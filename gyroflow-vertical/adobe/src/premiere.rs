@@ -17,6 +17,7 @@ impl pr::GpuFilter for PremiereGPU {
         Err(pr::Error::NotImplemented)
     }
     fn render(&self, filter: &pr::GpuFilterData, render_params: pr::RenderParams, frames: *const pr::sys::PPixHand, _frame_count: usize, out_frame: *mut pr::sys::PPixHand) -> Result<(), pr::Error> {
+        let t_start = std::time::Instant::now();
         let (frames, out_frame) = unsafe {
             (*filter.instance_ptr).outIsRealtime = 1;
             (*frames, *out_frame)
@@ -55,6 +56,7 @@ impl pr::GpuFilter for PremiereGPU {
                 let mut inst = inst.write();
                 inst.sync_copies(inst_id);
 
+                let t_inst = t_start.elapsed();
                 let clip_node = filter.video_segment_suite.acquire_operator_owner_node_id(filter.node_id())?;
                 let media_node = filter.video_segment_suite.acquire_input_node_id(clip_node, 0)?;
 
@@ -73,6 +75,7 @@ impl pr::GpuFilter for PremiereGPU {
                     }
                 }
 
+                let t_kf = t_start.elapsed();
                 let media_path = match filter.video_segment_suite.node_property(media_node.1, pr::Property::Media_InstanceString) {
                     Ok(pr::PropertyData::String(media_path)) => media_path,
                     _ => String::new()
@@ -132,7 +135,9 @@ impl pr::GpuFilter for PremiereGPU {
                 let ticks_per_sec = *TICKS_PER_SEC.get_or_init(|| pr::suites::Time::new().and_then(|x| x.ticks_per_second()).unwrap_or(254016000000) as f64);
 
                 // The clip's rotation in the sequence, for "Clip rotated in sequence" set to Auto
+                let t_rot0 = t_start.elapsed();
                 let detected_rotation = motion_rotation(filter, clip_node, render_params.clip_time()).unwrap_or(0.0);
+                let t_rot = t_start.elapsed() - t_rot0;
                 if inst.stored.read().detected_rotation != detected_rotation {
                     log::info!("Motion rotation of the clip: {detected_rotation}°");
                     inst.stored.write().detected_rotation = detected_rotation;
@@ -183,6 +188,7 @@ impl pr::GpuFilter for PremiereGPU {
                     }
                 }
 
+                let t_ramp = t_start.elapsed();
                 let path = params.get_string(Params::ProjectPath).unwrap();
                 if path.is_empty() {
                     return Ok(());
@@ -222,7 +228,10 @@ impl pr::GpuFilter for PremiereGPU {
                 // "Fit to timeline" fits the clip as the sequence shows it: turned back when the host turns it a quarter
                 base_inst.timeline_size = GyroflowPluginBase::rotated_size((render_params.render_width() as _, render_params.render_height() as _), params.host_rotation());
 
-                if let Ok(stab) = base_inst.stab_manager(&mut params, &super::global_inst().gyroflow.manager_cache, (out_size.0 as _, out_size.1 as _), false) {
+                let t_sm0 = t_start.elapsed();
+                let stab_res = base_inst.stab_manager(&mut params, &super::global_inst().gyroflow.manager_cache, (out_size.0 as _, out_size.1 as _), false);
+                let t_sm = t_start.elapsed();
+                if let Ok(stab) = stab_res {
                     /*{
                         let duration_ms = stab.params.read().duration_ms;
                         let old_range = stab.trim_ranges().first().cloned().unwrap_or((0.0, 1.0));
@@ -287,6 +296,7 @@ impl pr::GpuFilter for PremiereGPU {
                         input:  BufferDescription { size: src_size,  rect: None,           data: buffers.0, rotation: Some(input_rotation), texture_copy: buffers.2 },
                         output: BufferDescription { size: dest_size, rect: Some(out_rect), data: buffers.1, rotation: None,                 texture_copy: buffers.2 }
                     };
+                    let t_pp0 = t_start.elapsed();
                     if let Err(e) = match pixel_format {
                         pr::PixelFormat::GpuBgra4444_32f => stab.process_pixels::<RGBAf>(timestamp_us, None, &mut buffers),
                         pr::PixelFormat::GpuBgra4444_16f => stab.process_pixels::<RGBAf16>(timestamp_us, None, &mut buffers),
@@ -294,6 +304,14 @@ impl pr::GpuFilter for PremiereGPU {
                     } {
                         log::error!("Failed to process pixels: {e:?}");
                     }
+                    let t_end = t_start.elapsed();
+                    let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+                    let us = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
+                    perf_log(&format!(
+                        "{:?} {}x{}->{}x{} {:?} t={} | total {:.1} ms = instanta {:.1} + keyframes {:.1} + media {:.1} (rotatie {:.1}) + stab_manager {:.1} + pregatire {:.1} + process_pixels {:.1} (din care calcul+trimitere {:.1})",
+                        std::thread::current().id(), in_size.0, in_size.1, out_size.0, out_size.1, pixel_format, render_params.clip_time(),
+                        ms(t_end), ms(t_inst), ms(t_kf - t_inst), ms(t_ramp - t_kf), ms(t_rot), ms(t_sm - t_sm0), ms(t_pp0 - t_sm), ms(t_end - t_pp0),
+                        us(&gyroflow_plugin_base::gyroflow_core::PERF_PROC_US)));
                 } else {
                     log::error!("Key not found: {key}");
                 }
@@ -336,6 +354,23 @@ fn motion_rotation(filter: &pr::GpuFilterData, clip_node: i32, time: i64) -> Opt
         }
     }
     None
+}
+
+/// afterwedd: timing log, written only when the folder ~/Downloads/GyroflowPerf exists (never on other people's Macs)
+fn perf_log(line: &str) {
+    use std::io::Write;
+    use std::sync::atomic::{ AtomicU64, Ordering };
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let Some(dir) = DIR.get_or_init(|| {
+        let d = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads/GyroflowPerf");
+        d.is_dir().then_some(d)
+    }) else { return; };
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    if n > 400 && n % 25 != 0 { return; }   // the first 400 frames, then one in 25
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("perf.log")) {
+        let _ = writeln!(f, "{line}");
+    }
 }
 
 pr::define_gpu_filter!(PremiereGPU);
