@@ -800,6 +800,53 @@ impl StabilizationManager {
         self.current_compute_id.store(fastrand::u64(..), SeqCst);
     }
 
+    /// afterwedd: `recompute_threaded`, waited for: only what its checksums say changed is computed, and the checksums
+    /// are kept. False when it was cancelled (another computation started, or still loading)
+    pub fn recompute_blocking_checked(&self) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.recompute_threaded(move |(_, cancelled)| { let _ = tx.send(cancelled); });
+        matches!(rx.recv_timeout(std::time::Duration::from_secs(300)), Ok(false))
+    }
+
+    /// afterwedd: takes the smoothing and the zoom of `other`, the same video computed on another thread, when the
+    /// checksums `recompute_threaded` keeps for them (of the motion data, the smoothing and its settings, the horizon lock,
+    /// the keyframes, the lens and everything else they read) are the ones this stabilization has now. Then a
+    /// `recompute_blocking_checked` has nothing left to compute. False, and nothing taken, otherwise
+    pub fn adopt_computed_from(&self, other: &StabilizationManager) -> bool {
+        let (s_other, z_other) = (other.smoothing_checksum.load(SeqCst), other.zooming_checksum.load(SeqCst));
+        if s_other == 0 || z_other == 0 { return false; }
+        self.refresh_optical_correction();
+        let mut params = stabilization::ComputeParams::from_manager(self);
+        Self::apply_focal_length_smoothing(&mut params, &self.params);
+        params.calculate_camera_fovs();
+        let gyro_checksum = self.gyro.read().get_checksum();
+        if gyro_checksum != other.gyro.read().get_checksum() { return false; }
+        let s_key = self.smoothing.read().get_state_checksum(gyro_checksum, &params);
+        if s_key != s_other { return false; }
+        let z_key = zooming::get_checksum(&params, s_key);
+        if z_key != z_other { return false; }
+        {
+            let og = other.gyro.read();
+            let mut g = self.gyro.write();
+            if g.quaternions.len() != og.quaternions.len() || og.smoothed_quaternions.len() != og.quaternions.len() { return false; }
+            g.smoothed_quaternions = og.smoothed_quaternions.clone();
+            g.max_angles = og.max_angles;
+            g.smoothing_status = og.smoothing_status.clone();
+        }
+        {
+            let op = other.params.read();
+            let mut p = self.params.write();
+            if p.size != op.size || p.output_size != op.output_size || p.frame_count != op.frame_count { return false; }
+            p.fovs = op.fovs.clone();
+            p.minimal_fovs = op.minimal_fovs.clone();
+            p.min_fov = op.min_fov;
+            p.zooming_debug_points = op.zooming_debug_points.clone();
+        }
+        self.smoothing_checksum.store(s_key, SeqCst);
+        self.zooming_checksum.store(z_key, SeqCst);
+        true
+    }
+
     pub fn recompute_threaded<F: Fn((u64, bool)) + Send + Sync + Clone + 'static>(&self, cb: F) -> u64 {
         //self.recompute_smoothness();
         //self.recompute_adaptive_zoom();

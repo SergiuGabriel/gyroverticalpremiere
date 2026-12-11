@@ -7,13 +7,14 @@
 // (`take`) instead of loading the file itself, and goes on as before with everything that depends on the parameters.
 
 use crate::{ StabilizationManager, filesystem };
+use crate::gyroflow_core;
 use lru::LruCache;
 use parking_lot::{ Condvar, Mutex };
 use std::collections::HashMap;
 use std::sync::{ Arc, OnceLock };
 use std::time::{ Duration, Instant };
 
-type Loaded = (StabilizationManager, gyroflow_core::telemetry_parser::util::VideoMetadata);
+type Loaded = (StabilizationManager, gyroflow_core::telemetry_parser::util::VideoMetadata, Option<Arc<StabilizationManager>>);
 
 struct Slot {
     result: Mutex<Option<Option<Loaded>>>, // None: still loading; Some(None): failed
@@ -44,15 +45,22 @@ const MAX_LOADING: usize = 2;
 
 /// Starts loading `path` (a video, not a .gyroflow project) in the background, unless it's loaded, loading, or was just
 /// used. `manager_cache` gives the lens profile database to share, as `stab_manager` does
-pub fn request(path: &str, manager_cache: &Mutex<LruCache<String, Arc<StabilizationManager>>>) {
-    if path.is_empty() || path.ends_with(".gyroflow") { return; }
+/// Whether `request` would start loading `path` (cheap: tells whether to read the parameters for a `SpecInput`)
+pub fn wants(path: &str, manager_cache: &Mutex<LruCache<String, Arc<StabilizationManager>>>) -> bool {
+    if path.is_empty() || path.ends_with(".gyroflow") { return false; }
     if let Some(t) = recently_taken().lock().peek(path) {
-        if t.elapsed() < Duration::from_secs(120) { return; }
+        if t.elapsed() < Duration::from_secs(120) { return false; }
     }
     // A video some effect already uses: its stabilization is in the cache (keyed by more than the path, so look inside)
+    let url = filesystem::path_to_url(path);
     for (_, v) in manager_cache.lock().iter() {
-        if v.input_file.read().url == filesystem::path_to_url(path) { return; }
+        if v.input_file.read().url == url { return false; }
     }
+    !slots().lock().contains_key(path)
+}
+
+pub fn request(path: &str, manager_cache: &Mutex<LruCache<String, Arc<StabilizationManager>>>, spec: Option<SpecInput>) {
+    if !wants(path, manager_cache) { return; }
     let lens_db = {
         let lock = manager_cache.lock();
         lock.iter().find(|(_, v)| v.lens_profile_db.read().loaded).map(|(_, v)| v.lens_profile_db.clone())
@@ -75,6 +83,10 @@ pub fn request(path: &str, manager_cache: &Mutex<LruCache<String, Arc<Stabilizat
         slot
     };
     let path = path.to_string();
+    let lens_db_for_spec: Option<Arc<StabilizationManager>> = {
+        let lock = manager_cache.lock();
+        lock.iter().find(|(_, v)| v.lens_profile_db.read().loaded).map(|(_, v)| v.clone())
+    };
     let _ = std::thread::Builder::new().name("gyroflow-preload".into()).spawn(move || {
         let t0 = Instant::now();
         let mut stab = StabilizationManager::default();
@@ -86,7 +98,24 @@ pub fn request(path: &str, manager_cache: &Mutex<LruCache<String, Arc<Stabilizat
         });
         let ok = res.is_ok();
         note(format!("preincarcare {} in {:.0} ms{}", filesystem::get_filename(&url), t0.elapsed().as_secs_f64() * 1000.0, if ok { "" } else { " (esuat)" }));
-        *slot.result.lock() = Some(res.ok().map(|md| (stab, md)));
+        // The stabilization computed ahead, on a stabilization of its own loaded the same way (the file is in the OS
+        // cache now), never the one handed out
+        let mut speculative = None;
+        if let (true, Some(mut spec)) = (ok, spec) {
+            let t1 = Instant::now();
+            let _ = spec.params.set_string(Params::ProjectPath, &path);
+            let _ = spec.params.set_string(Params::ProjectData, "");
+            let cache = Mutex::new(LruCache::new(std::num::NonZeroUsize::new(2).unwrap()));
+            if let Some(db) = &lens_db_for_spec { cache.lock().put("lens".into(), db.clone()); }
+            SPECULATING.with(|c| c.set(true));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| spec.inst.stab_manager(&mut spec.params, &cache, spec.out_size, false)));
+            SPECULATING.with(|c| c.set(false));
+            match r {
+                Ok(Ok(m)) => { speculative = Some(m); note(format!("calcul in avans {} in {:.0} ms", filesystem::get_filename(&url), t1.elapsed().as_secs_f64() * 1000.0)); }
+                _ => note(format!("calcul in avans {} esuat", filesystem::get_filename(&url))),
+            }
+        }
+        *slot.result.lock() = Some(res.ok().map(|md| (stab, md, speculative)));
         slot.done.notify_all();
     });
 }
@@ -107,4 +136,144 @@ pub fn take(path: &str) -> Option<Loaded> {
     note(format!("clip nou {}: {} (asteptat {:.0} ms)", path.rsplit('/').next().unwrap_or(path),
                  if loaded.is_some() { "preincarcat" } else { "nepreincarcat" }, t0.elapsed().as_secs_f64() * 1000.0));
     loaded
+}
+
+
+// ------------------------------------------------------------------------------------------------------------------------
+// Speculative stabilization: the clip coming up computed ahead with the settings of the clip playing now (`SnapshotParams`).
+// Its result is only used when the core's own checksums of everything the smoothing and the zoom read come out the same
+// for the real clip (`StabilizationManager::adopt_computed_from`), otherwise the real clip is computed as it always was.
+
+use crate::{ Params, GyroflowPluginParams, GyroflowPluginBaseInstance, PluginResult, TimeType };
+
+use std::cell::{ Cell, RefCell };
+
+thread_local! {
+    /// Set on the background thread while it computes a clip ahead (no preloaded video taken, no dialogs)
+    pub static SPECULATING: Cell<bool> = const { Cell::new(false) };
+    /// The clip computed ahead, for the `configure` that follows on this thread
+    pub static PENDING_SPEC: RefCell<Option<Arc<StabilizationManager>>> = const { RefCell::new(None) };
+}
+pub fn speculating() -> bool { SPECULATING.with(|c| c.get()) }
+
+const ALL_PARAMS: &[Params] = &[
+    Params::Logo,
+    Params::InstanceId,
+    Params::ProjectData,
+    Params::EmbeddedLensProfile,
+    Params::EmbeddedPreset,
+    Params::ProjectGroup,
+    Params::ProjectGroupEnd,
+    Params::LoadCurrent,
+    Params::ProjectPath,
+    Params::Browse,
+    Params::LoadLens,
+    Params::OpenGyroflow,
+    Params::ReloadProject,
+    Params::OpenRecentProject,
+    Params::Status,
+    Params::AdjustGroup,
+    Params::AdjustGroupEnd,
+    Params::Fov,
+    Params::Smoothness,
+    Params::ZoomLimit,
+    Params::LensCorrectionStrength,
+    Params::HorizonLockAmount,
+    Params::HorizonLockRoll,
+    Params::AdditionalPitch,
+    Params::AdditionalYaw,
+    Params::InputRotation,
+    Params::Rotation,
+    Params::VideoSpeed,
+    Params::DisableStretch,
+    Params::IntegrationMethod,
+    Params::KeyframesGroup,
+    Params::KeyframesGroupEnd,
+    Params::UseGyroflowsKeyframes,
+    Params::RecalculateKeyframes,
+    Params::OutputSizeGroup,
+    Params::OutputSizeGroupEnd,
+    Params::OutputWidth,
+    Params::OutputHeight,
+    Params::OutputSizeToTimeline,
+    Params::OutputSizeSwap,
+    Params::ToggleOverview,
+    Params::DontDrawOutside,
+    Params::IncludeProjectData,
+    Params::StabilizationSpeedRamp,
+    Params::InfoGroup,
+    Params::InfoGroupEnd,
+    Params::LoadedProject,
+    Params::LoadedPreset,
+    Params::LoadedLens,
+    Params::CreateCamera,
+    Params::Interpolation,
+    Params::FusionStartFrame,
+    Params::SaveDefault,
+    Params::SequenceRotation
+];
+
+/// The values of an effect's parameters at one moment, read once on the render thread, for a computation on another thread
+#[derive(Clone, Default)]
+pub struct SnapshotParams {
+    f64s: HashMap<Params, f64>,
+    bools: HashMap<Params, bool>,
+    strings: HashMap<Params, String>,
+    i32s: HashMap<Params, i32>,
+    keyframed: Vec<Params>,
+    host_rotation: f64,
+}
+impl SnapshotParams {
+    pub fn capture(p: &dyn GyroflowPluginParams) -> Self {
+        let mut s = Self { host_rotation: p.host_rotation(), ..Default::default() };
+        for &param in ALL_PARAMS {
+            if let Ok(v) = p.get_f64(param)    { s.f64s.insert(param, v); }
+            if let Ok(v) = p.get_bool(param)   { s.bools.insert(param, v); }
+            if let Ok(v) = p.get_i32(param)    { s.i32s.insert(param, v); }
+            if let Ok(v) = p.get_string(param) { s.strings.insert(param, v); }
+            if p.is_keyframed(param) { s.keyframed.push(param); }
+        }
+        s
+    }
+    pub fn any_keyframed(&self) -> bool { !self.keyframed.is_empty() }
+}
+impl GyroflowPluginParams for SnapshotParams {
+    fn set_enabled(&mut self, _: Params, _: bool) -> PluginResult<()> { Ok(()) }
+    fn set_label(&mut self, _: Params, _: &str) -> PluginResult<()> { Ok(()) }
+    fn set_hint(&mut self, _: Params, _: &str) -> PluginResult<()> { Ok(()) }
+    fn set_f64(&mut self, p: Params, v: f64) -> PluginResult<()> { self.f64s.insert(p, v); Ok(()) }
+    fn get_f64(&self, p: Params) -> PluginResult<f64> { self.f64s.get(&p).copied().ok_or_else(|| format!("{p:?} not captured").into()) }
+    fn get_f64_at_time(&self, p: Params, _: TimeType) -> PluginResult<f64> { self.get_f64(p) }
+    fn set_bool(&mut self, p: Params, v: bool) -> PluginResult<()> { self.bools.insert(p, v); Ok(()) }
+    fn get_bool(&self, p: Params) -> PluginResult<bool> { self.bools.get(&p).copied().ok_or_else(|| format!("{p:?} not captured").into()) }
+    fn get_bool_at_time(&self, p: Params, _: TimeType) -> PluginResult<bool> { self.get_bool(p) }
+    fn set_string(&mut self, p: Params, v: &str) -> PluginResult<()> { self.strings.insert(p, v.to_owned()); Ok(()) }
+    fn get_string(&self, p: Params) -> PluginResult<String> { self.strings.get(&p).cloned().ok_or_else(|| format!("{p:?} not captured").into()) }
+    fn set_i32(&mut self, p: Params, v: i32) -> PluginResult<()> { self.i32s.insert(p, v); Ok(()) }
+    fn get_i32(&self, p: Params) -> PluginResult<i32> { self.i32s.get(&p).copied().ok_or_else(|| format!("{p:?} not captured").into()) }
+    fn is_keyframed(&self, p: Params) -> bool { self.keyframed.contains(&p) }
+    fn get_keyframes(&self, _: Params) -> Vec<(TimeType, f64)> { Vec::new() }
+    fn clear_keyframes(&mut self, _: Params) -> PluginResult<()> { Ok(()) }
+    fn set_f64_at_time(&mut self, _: Params, _: TimeType, _: f64) -> PluginResult<()> { Ok(()) }
+    fn host_rotation(&self) -> f64 { self.host_rotation }
+}
+
+/// What the background thread needs to compute a clip ahead the way the clip playing now is computed
+#[derive(Clone)]
+pub struct SpecInput {
+    pub inst: GyroflowPluginBaseInstance,
+    pub params: SnapshotParams,
+    pub out_size: (usize, usize),
+}
+impl SpecInput {
+    /// None when the settings are keyframed (their keys are the playing clip's times, they say nothing of another clip)
+    pub fn new(inst: &GyroflowPluginBaseInstance, params: &dyn GyroflowPluginParams, out_size: (usize, usize)) -> Option<Self> {
+        let params = SnapshotParams::capture(params);
+        if params.any_keyframed() { return None; }
+        let mut inst = inst.clone();
+        inst.managers.clear();
+        inst.reload_values_from_project = false;
+        inst.ever_changed = false;
+        Some(Self { inst, params, out_size })
+    }
 }

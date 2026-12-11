@@ -1001,7 +1001,27 @@ impl GyroflowPluginBaseInstance {
 
         if recompute {
             stab.invalidate_smoothing();
-            stab.recompute_blocking();
+            // afterwedd: a clip computed ahead (`preload`) with exactly what this one computes, by the core's checksums of
+            // everything the smoothing and the zoom read, gives its result; anything else is computed as always
+            let spec = preload::PENDING_SPEC.with(|c| c.borrow_mut().take());
+            let t = std::time::Instant::now();
+            let how = if preload::speculating() {
+                // Ahead: with the checksums kept, to compare with
+                if !stab.recompute_blocking_checked() { stab.invalidate_smoothing(); stab.recompute_blocking(); }
+                ""
+            } else if let Some(spec) = spec {
+                if stab.adopt_computed_from(&spec) {
+                    if stab.recompute_blocking_checked() { "rezultat calculat in avans folosit" }
+                    else { stab.invalidate_smoothing(); stab.recompute_blocking(); "calculat din nou (anulat)" }
+                } else {
+                    stab.recompute_blocking();
+                    "calculat complet (setari diferite de clipul anterior)"
+                }
+            } else {
+                stab.recompute_blocking();
+                "calculat complet"
+            };
+            if !how.is_empty() { preload::note(format!("stabilizare: {how}, {:.0} ms", t.elapsed().as_secs_f64() * 1000.0)); }
         } else {
             stab.invalidate_blocking_smoothing();
         }
@@ -1117,9 +1137,13 @@ impl GyroflowPluginBaseInstance {
             log::info!("new stab manager for key: {key}");
             let t_new = std::time::Instant::now();
             // afterwedd: the video loaded ahead in the background (`preload`), when the clip was coming up on the timeline
-            let preloaded = if !path.ends_with(".gyroflow") { preload::take(&path) } else { None };
+            let preloaded = if !path.ends_with(".gyroflow") && !preload::speculating() { preload::take(&path) } else { None };
             let (mut stab, mut preloaded_md) = match preloaded {
-                Some((stab, md)) => (stab, Some(md)),
+                Some((stab, md, spec)) => {
+                    // Computed ahead too: offered to `configure` below, which only takes it when it's the same computation
+                    preload::PENDING_SPEC.with(|c| *c.borrow_mut() = spec);
+                    (stab, Some(md))
+                },
                 None => (StabilizationManager::default(), None)
             };
             if preloaded_md.is_none() {

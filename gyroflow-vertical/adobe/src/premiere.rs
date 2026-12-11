@@ -76,7 +76,6 @@ impl pr::GpuFilter for PremiereGPU {
                 }
 
                 let t_kf = t_start.elapsed();
-                prefetch_upcoming(filter, &render_params);
                 let media_path = match filter.video_segment_suite.node_property(media_node.1, pr::Property::Media_InstanceString) {
                     Ok(pr::PropertyData::String(media_path)) => media_path,
                     _ => String::new()
@@ -232,6 +231,17 @@ impl pr::GpuFilter for PremiereGPU {
                 let t_sm0 = t_start.elapsed();
                 let stab_res = base_inst.stab_manager(&mut params, &super::global_inst().gyroflow.manager_cache, (out_size.0 as _, out_size.1 as _), false);
                 let t_sm = t_start.elapsed();
+                // afterwedd: the clips coming up, loaded and computed ahead in the background with this clip's settings
+                {
+                    let cache = &super::global_inst().gyroflow.manager_cache;
+                    let upcoming = upcoming_paths(filter, &render_params, cache);
+                    if !upcoming.is_empty() {
+                        let spec = gyroflow_plugin_base::preload::SpecInput::new(&*base_inst, &params, (out_size.0 as _, out_size.1 as _));
+                        for path in upcoming {
+                            gyroflow_plugin_base::preload::request(&path, cache, spec.clone());
+                        }
+                    }
+                }
                 if let Ok(stab) = stab_res {
                     /*{
                         let duration_ms = stab.params.read().duration_ms;
@@ -357,21 +367,21 @@ fn motion_rotation(filter: &pr::GpuFilterData, clip_node: i32, time: i64) -> Opt
     None
 }
 
-/// afterwedd: starts loading, in the background, the videos of the clips with Gyroflow that come up on the timeline in the
-/// next seconds (`gyroflow_plugin_base::preload`), so playback doesn't stop at each new clip. At most once a second
-fn prefetch_upcoming(filter: &pr::GpuFilterData, render_params: &pr::RenderParams) {
+/// afterwedd: the videos (or their projects) of the clips with Gyroflow that come up on the timeline in the next seconds
+/// and aren't loaded yet (`gyroflow_plugin_base::preload`), so playback doesn't stop at each new clip. At most once a second
+fn upcoming_paths(filter: &pr::GpuFilterData, render_params: &pr::RenderParams, cache: &gyroflow_plugin_base::parking_lot::Mutex<gyroflow_plugin_base::lru::LruCache<String, std::sync::Arc<gyroflow_plugin_base::StabilizationManager>>>) -> Vec<String> {
     use std::sync::Mutex;
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     {
         let mut last = LAST.lock().unwrap();
-        if last.map(|t| t.elapsed().as_millis() < 1000).unwrap_or(false) { return; }
+        if last.map(|t| t.elapsed().as_millis() < 1000).unwrap_or(false) { return Vec::new(); }
         *last = Some(std::time::Instant::now());
     }
     let suite = &filter.video_segment_suite;
     let now = render_params.sequence_time();
     let ticks_per_sec = pr::suites::Time::new().and_then(|x| x.ticks_per_second()).unwrap_or(254016000000);
     let horizon = now + 20 * ticks_per_sec;
-    let Ok(segs) = suite.acquire_video_segments_id(filter.timeline_id()) else { return; };
+    let Ok(segs) = suite.acquire_video_segments_id(filter.timeline_id()) else { return Vec::new(); };
     let mut paths: Vec<String> = Vec::new();
     let count = suite.segment_count(segs).unwrap_or(0);
     for i in 0..count.min(2000) {
@@ -383,11 +393,10 @@ fn prefetch_upcoming(filter: &pr::GpuFilterData, render_params: &pr::RenderParam
         if paths.len() >= 8 { break; }
     }
     let _ = suite.release_video_segments_id(segs);
-    let cache = &super::global_inst().gyroflow.manager_cache;
-    for media in paths {
-        let path = GyroflowPluginBase::get_project_path(&media).unwrap_or(media);
-        gyroflow_plugin_base::preload::request(&path, cache);
-    }
+    paths.into_iter()
+        .map(|media| GyroflowPluginBase::get_project_path(&media).unwrap_or(media))
+        .filter(|p| gyroflow_plugin_base::preload::wants(p, cache))
+        .collect()
 }
 /// The media paths of the clips under `node` that have a Gyroflow effect
 fn collect_gyroflow_media(suite: &pr::suites::VideoSegment, node: i32, depth: u32, out: &mut Vec<String>) {
