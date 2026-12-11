@@ -1,4 +1,5 @@
 
+pub mod preload;
 use lru::LruCache;
 use parking_lot::{ Mutex, RwLock };
 use std::cell::Cell;
@@ -1114,8 +1115,14 @@ impl GyroflowPluginBaseInstance {
             stab
         } else {
             log::info!("new stab manager for key: {key}");
-            let mut stab = StabilizationManager::default();
-            {
+            let t_new = std::time::Instant::now();
+            // afterwedd: the video loaded ahead in the background (`preload`), when the clip was coming up on the timeline
+            let preloaded = if !path.ends_with(".gyroflow") { preload::take(&path) } else { None };
+            let (mut stab, mut preloaded_md) = match preloaded {
+                Some((stab, md)) => (stab, Some(md)),
+                None => (StabilizationManager::default(), None)
+            };
+            if preloaded_md.is_none() {
                 // Find first lens profile database with loaded profiles
                 let lock = manager_cache.lock();
                 for (_, v) in lock.iter() {
@@ -1133,10 +1140,13 @@ impl GyroflowPluginBaseInstance {
             if !path.ends_with(".gyroflow") {
                 let url = filesystem::path_to_url(&path);
                 // A file that can't be opened (moved, or on a volume that isn't mounted) is one that can't be loaded
-                let loaded = filesystem::open_file(&url, false, false).map_err(gyroflow_core::GyroflowCoreError::from).and_then(|mut file| {
-                    let filesize = file.size;
-                    stab.load_video_file(file.get_file(), filesize, &url, None, true)
-                });
+                let loaded = if let Some(md) = preloaded_md.take() { Ok(md) } else {
+                    filesystem::open_file(&url, false, false).map_err(gyroflow_core::GyroflowCoreError::from).and_then(|mut file| {
+                        let filesize = file.size;
+                        stab.load_video_file(file.get_file(), filesize, &url, None, true)
+                    })
+                };
+                preload::note(format!("incarcare video {:.0} ms", t_new.elapsed().as_secs_f64() * 1000.0));
                 match loaded {
                     Ok(md) => {
                         if out_size != (0, 0) {
@@ -1358,7 +1368,9 @@ impl GyroflowPluginBaseInstance {
                 stab.disable_lens_stretch(self.anamorphic_adjust_size);
             }
 
+            let t_conf = std::time::Instant::now();
             self.configure(params, &stab, out_size, true)?;
+            preload::note(format!("calcul stabilizare {:.0} ms (clip nou in total {:.0} ms)", t_conf.elapsed().as_secs_f64() * 1000.0, t_new.elapsed().as_secs_f64() * 1000.0));
 
             let stab = Arc::new(stab);
             // Insert to static global cache
