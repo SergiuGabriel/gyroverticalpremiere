@@ -101,6 +101,7 @@ pub fn request(path: &str, manager_cache: &Mutex<LruCache<String, Arc<Stabilizat
         // The stabilization computed ahead, on a stabilization of its own loaded the same way (the file is in the OS
         // cache now), never the one handed out
         let mut speculative = None;
+        if spec.is_none() { note("calcul in avans: fara setari".into()); }
         if let (true, Some(mut spec)) = (ok, spec) {
             let t1 = Instant::now();
             let _ = spec.params.set_string(Params::ProjectPath, &path);
@@ -266,10 +267,11 @@ pub struct SpecInput {
     pub out_size: (usize, usize),
 }
 impl SpecInput {
-    /// None when the settings are keyframed (their keys are the playing clip's times, they say nothing of another clip)
     pub fn new(inst: &GyroflowPluginBaseInstance, params: &dyn GyroflowPluginParams, out_size: (usize, usize)) -> Option<Self> {
-        let params = SnapshotParams::capture(params);
-        if params.any_keyframed() { return None; }
+        // Keyframed settings are taken at this moment: the checksums compared before the result is used cover the keyframes
+        // (the zoom's and the smoothing's), so a clip keyframed otherwise is computed again, never shown with these
+        let mut params = SnapshotParams::capture(params);
+        params.keyframed.clear();
         let mut inst = inst.clone();
         inst.managers.clear();
         inst.reload_values_from_project = false;
