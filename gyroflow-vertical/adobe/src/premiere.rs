@@ -374,13 +374,13 @@ fn upcoming_paths(filter: &pr::GpuFilterData, render_params: &pr::RenderParams, 
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     {
         let mut last = LAST.lock().unwrap();
-        if last.map(|t| t.elapsed().as_millis() < 1000).unwrap_or(false) { return Vec::new(); }
+        if last.map(|t| t.elapsed().as_millis() < 500).unwrap_or(false) { return Vec::new(); }
         *last = Some(std::time::Instant::now());
     }
     let suite = &filter.video_segment_suite;
     let now = render_params.sequence_time();
     let ticks_per_sec = pr::suites::Time::new().and_then(|x| x.ticks_per_second()).unwrap_or(254016000000);
-    let horizon = now + 20 * ticks_per_sec;
+    let horizon = now + 30 * ticks_per_sec;
     let Ok(segs) = suite.acquire_video_segments_id(filter.timeline_id()) else { return Vec::new(); };
     let mut paths: Vec<String> = Vec::new();
     let count = suite.segment_count(segs).unwrap_or(0);
@@ -390,7 +390,7 @@ fn upcoming_paths(filter: &pr::GpuFilterData, render_params: &pr::RenderParams, 
         let Ok(node) = suite.acquire_node_id(segs, &mut hash) else { continue; };
         collect_gyroflow_media(suite, node, 0, &mut paths);
         let _ = suite.release_video_node_id(node);
-        if paths.len() >= 8 { break; }
+        if paths.len() >= 12 { break; }
     }
     let _ = suite.release_video_segments_id(segs);
     paths.into_iter()
@@ -400,7 +400,7 @@ fn upcoming_paths(filter: &pr::GpuFilterData, render_params: &pr::RenderParams, 
 }
 /// The media paths of the clips under `node` that have a Gyroflow effect
 fn collect_gyroflow_media(suite: &pr::suites::VideoSegment, node: i32, depth: u32, out: &mut Vec<String>) {
-    if depth > 6 || out.len() >= 8 { return; }
+    if depth > 6 || out.len() >= 12 { return; }
     let has_gyroflow = (0..suite.node_operator_count(node).unwrap_or(0)).any(|i| {
         let Ok(op) = suite.acquire_operator_node_id(node, i) else { return false; };
         let yes = matches!(suite.node_property(op, pr::Property::Effect_FilterMatchName), Ok(pr::PropertyData::String(n)) if n.to_lowercase().contains("gyroflow"));

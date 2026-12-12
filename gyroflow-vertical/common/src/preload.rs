@@ -40,22 +40,22 @@ fn recently_taken() -> &'static Mutex<LruCache<String, Instant>> {
     R.get_or_init(|| Mutex::new(LruCache::new(std::num::NonZeroUsize::new(64).unwrap())))
 }
 
-const MAX_SLOTS: usize = 6;
-const MAX_LOADING: usize = 2;
+/// Stabilizations already computed, by video path: another effect on the same file (the pieces of a cut clip, each with
+/// its own instance) takes the result when the core's checksums agree (`adopt_computed_from`) instead of computing again
+pub fn computed() -> &'static Mutex<LruCache<String, Arc<StabilizationManager>>> {
+    static C: OnceLock<Mutex<LruCache<String, Arc<StabilizationManager>>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(LruCache::new(std::num::NonZeroUsize::new(48).unwrap())))
+}
+
+const MAX_SLOTS: usize = 48;
+const MAX_LOADING: usize = 3;
 
 /// Starts loading `path` (a video, not a .gyroflow project) in the background, unless it's loaded, loading, or was just
 /// used. `manager_cache` gives the lens profile database to share, as `stab_manager` does
 /// Whether `request` would start loading `path` (cheap: tells whether to read the parameters for a `SpecInput`)
 pub fn wants(path: &str, manager_cache: &Mutex<LruCache<String, Arc<StabilizationManager>>>) -> bool {
     if path.is_empty() || path.ends_with(".gyroflow") { return false; }
-    if let Some(t) = recently_taken().lock().peek(path) {
-        if t.elapsed() < Duration::from_secs(120) { return false; }
-    }
-    // A video some effect already uses: its stabilization is in the cache (keyed by more than the path, so look inside)
-    let url = filesystem::path_to_url(path);
-    for (_, v) in manager_cache.lock().iter() {
-        if v.input_file.read().url == url { return false; }
-    }
+    let _ = manager_cache;
     !slots().lock().contains_key(path)
 }
 
@@ -121,7 +121,8 @@ pub fn request(path: &str, manager_cache: &Mutex<LruCache<String, Arc<Stabilizat
     });
 }
 
-/// The video at `path` loaded ahead, waiting for it when it's still loading. None when it wasn't requested or failed
+/// The video at `path` loaded ahead, waiting for it when it's still loading. None when it wasn't requested or failed.
+/// A copy (`get_cloned`): the loaded one stays, for the other effects on the same file (the pieces of a cut clip)
 pub fn take(path: &str) -> Option<Loaded> {
     let slot = slots().lock().get(path).cloned()?;
     let t0 = Instant::now();
@@ -130,10 +131,12 @@ pub fn take(path: &str) -> Option<Loaded> {
         while r.is_none() {
             if slot.done.wait_for(&mut r, Duration::from_secs(30)).timed_out() { break; }
         }
-        r.take().flatten()
+        match r.as_ref() {
+            Some(Some((stab, md, spec))) => Some((stab.get_cloned(), md.clone(), spec.clone())),
+            _ => None
+        }
     };
-    slots().lock().remove(path);
-    recently_taken().lock().put(path.to_string(), Instant::now());
+    if loaded.is_none() { slots().lock().remove(path); }
     note(format!("clip nou {}: {} (asteptat {:.0} ms)", path.rsplit('/').next().unwrap_or(path),
                  if loaded.is_some() { "preincarcat" } else { "nepreincarcat" }, t0.elapsed().as_secs_f64() * 1000.0));
     loaded

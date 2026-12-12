@@ -1014,11 +1014,11 @@ impl GyroflowPluginBaseInstance {
                     if stab.recompute_blocking_checked() { "rezultat calculat in avans folosit" }
                     else { stab.invalidate_smoothing(); stab.recompute_blocking(); "calculat din nou (anulat)" }
                 } else {
-                    stab.recompute_blocking();
-                    "calculat complet (setari diferite de clipul anterior)"
+                    if !stab.recompute_blocking_checked() { stab.invalidate_smoothing(); stab.recompute_blocking(); }
+                    "calculat complet (setari diferite de cele calculate in avans)"
                 }
             } else {
-                stab.recompute_blocking();
+                if !stab.recompute_blocking_checked() { stab.invalidate_smoothing(); stab.recompute_blocking(); }
                 "calculat complet"
             };
             if !how.is_empty() { preload::note(format!("stabilizare: {how}, {:.0} ms", t.elapsed().as_secs_f64() * 1000.0)); }
@@ -1141,11 +1141,17 @@ impl GyroflowPluginBaseInstance {
             let (mut stab, mut preloaded_md) = match preloaded {
                 Some((stab, md, spec)) => {
                     // Computed ahead too: offered to `configure` below, which only takes it when it's the same computation
+                    if let Some(spec) = &spec { preload::computed().lock().put(path.clone(), spec.clone()); }
                     preload::PENDING_SPEC.with(|c| *c.borrow_mut() = spec);
                     (stab, Some(md))
                 },
                 None => (StabilizationManager::default(), None)
             };
+            if !preload::speculating() && preload::PENDING_SPEC.with(|c| c.borrow().is_none()) {
+                // The same file computed before, for another effect on it
+                let prev = preload::computed().lock().get(&path).cloned();
+                preload::PENDING_SPEC.with(|c| *c.borrow_mut() = prev);
+            }
             if preloaded_md.is_none() {
                 // Find first lens profile database with loaded profiles
                 let lock = manager_cache.lock();
@@ -1397,6 +1403,7 @@ impl GyroflowPluginBaseInstance {
             preload::note(format!("calcul stabilizare {:.0} ms (clip nou in total {:.0} ms)", t_conf.elapsed().as_secs_f64() * 1000.0, t_new.elapsed().as_secs_f64() * 1000.0));
 
             let stab = Arc::new(stab);
+            if !preload::speculating() && !path.ends_with(".gyroflow") { preload::computed().lock().put(path.clone(), stab.clone()); }
             // Insert to static global cache
             manager_cache.lock().put(key.to_owned(), stab.clone());
             // Cache it in this instance as well
