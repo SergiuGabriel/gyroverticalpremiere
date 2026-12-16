@@ -1009,8 +1009,10 @@ impl GyroflowPluginBaseInstance {
                 // Ahead: with the checksums kept, to compare with
                 if !stab.recompute_blocking_checked() { stab.invalidate_smoothing(); stab.recompute_blocking(); }
                 ""
-            } else if let Some(spec) = spec {
-                if stab.adopt_computed_from(&spec) {
+            } else if let Some((spec, spec_keys)) = spec {
+                // The plugin's values (in the keyframes, with the host's rotation of the clip) the same as well: the core's
+                // checksums don't cover them
+                if self.keyframable_params.read().checksum() == spec_keys && stab.adopt_computed_from(&spec) {
                     if stab.recompute_blocking_checked() { "rezultat calculat in avans folosit" }
                     else { stab.invalidate_smoothing(); stab.recompute_blocking(); "calculat din nou (anulat)" }
                 } else {
@@ -1403,7 +1405,7 @@ impl GyroflowPluginBaseInstance {
             preload::note(format!("calcul stabilizare {:.0} ms (clip nou in total {:.0} ms)", t_conf.elapsed().as_secs_f64() * 1000.0, t_new.elapsed().as_secs_f64() * 1000.0));
 
             let stab = Arc::new(stab);
-            if !preload::speculating() && !path.ends_with(".gyroflow") { preload::computed().lock().put(path.clone(), stab.clone()); }
+            if !preload::speculating() && !path.ends_with(".gyroflow") { preload::computed().lock().put(path.clone(), (stab.clone(), self.keyframable_params.read().checksum())); }
             // Insert to static global cache
             manager_cache.lock().put(key.to_owned(), stab.clone());
             // Cache it in this instance as well

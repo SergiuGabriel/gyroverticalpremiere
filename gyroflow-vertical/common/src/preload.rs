@@ -14,7 +14,11 @@ use std::collections::HashMap;
 use std::sync::{ Arc, OnceLock };
 use std::time::{ Duration, Instant };
 
-type Loaded = (StabilizationManager, gyroflow_core::telemetry_parser::util::VideoMetadata, Option<Arc<StabilizationManager>>);
+/// A stabilization computed by another instance, with what that instance's parameters gave its keyframes (the plugin's
+/// values reach the core through a keyframe provider, which the core's own checksums don't see: the smoothness, the zoom
+/// limit, the horizon lock and its roll, which has the host's rotation of the clip in it, the speed, the rotation)
+pub type Computed = (Arc<StabilizationManager>, (bool, u64));
+type Loaded = (StabilizationManager, gyroflow_core::telemetry_parser::util::VideoMetadata, Option<Computed>);
 
 struct Slot {
     result: Mutex<Option<Option<Loaded>>>, // None: still loading; Some(None): failed
@@ -42,8 +46,8 @@ fn recently_taken() -> &'static Mutex<LruCache<String, Instant>> {
 
 /// Stabilizations already computed, by video path: another effect on the same file (the pieces of a cut clip, each with
 /// its own instance) takes the result when the core's checksums agree (`adopt_computed_from`) instead of computing again
-pub fn computed() -> &'static Mutex<LruCache<String, Arc<StabilizationManager>>> {
-    static C: OnceLock<Mutex<LruCache<String, Arc<StabilizationManager>>>> = OnceLock::new();
+pub fn computed() -> &'static Mutex<LruCache<String, Computed>> {
+    static C: OnceLock<Mutex<LruCache<String, Computed>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(LruCache::new(std::num::NonZeroUsize::new(48).unwrap())))
 }
 
@@ -112,7 +116,7 @@ pub fn request(path: &str, manager_cache: &Mutex<LruCache<String, Arc<Stabilizat
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| spec.inst.stab_manager(&mut spec.params, &cache, spec.out_size, false)));
             SPECULATING.with(|c| c.set(false));
             match r {
-                Ok(Ok(m)) => { speculative = Some(m); note(format!("calcul in avans {} in {:.0} ms", filesystem::get_filename(&url), t1.elapsed().as_secs_f64() * 1000.0)); }
+                Ok(Ok(m)) => { speculative = Some((m, spec.inst.keyframable_params.read().checksum())); note(format!("calcul in avans {} in {:.0} ms", filesystem::get_filename(&url), t1.elapsed().as_secs_f64() * 1000.0)); }
                 _ => note(format!("calcul in avans {} esuat", filesystem::get_filename(&url))),
             }
         }
@@ -156,7 +160,7 @@ thread_local! {
     /// Set on the background thread while it computes a clip ahead (no preloaded video taken, no dialogs)
     pub static SPECULATING: Cell<bool> = const { Cell::new(false) };
     /// The clip computed ahead, for the `configure` that follows on this thread
-    pub static PENDING_SPEC: RefCell<Option<Arc<StabilizationManager>>> = const { RefCell::new(None) };
+    pub static PENDING_SPEC: RefCell<Option<Computed>> = const { RefCell::new(None) };
 }
 pub fn speculating() -> bool { SPECULATING.with(|c| c.get()) }
 
