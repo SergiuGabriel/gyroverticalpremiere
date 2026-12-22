@@ -6,7 +6,6 @@ mod complementary;
 mod vqf;
 pub mod gyro_bias;
 
-use std::collections::BTreeMap;
 use nalgebra::*;
 use super::gyro_source::{TimeIMU, Quat64, TimeQuat};
 use ahrs::{Ahrs, Madgwick, Mahony};
@@ -61,8 +60,8 @@ use complementary_v2::ComplementaryFilterV2;
 
 impl GyroIntegrator for ComplementaryIntegrator {
     fn integrate(imu_data: &[TimeIMU], duration_ms: f64) -> TimeQuat {
-        if imu_data.is_empty() { return BTreeMap::new(); }
-        let mut quats = BTreeMap::new();
+        if imu_data.is_empty() { return TimeQuat::new(); }
+        let mut quats = TimeQuat::new();
         let sample_time_ms = duration_ms / imu_data.len() as f64;
 
         let mut f = ComplementaryFilterV2::default();
@@ -119,30 +118,17 @@ impl GyroIntegrator for VQFIntegrator {
 impl VQFIntegrator {
     /// `bias` is removed from the gyro samples first, VQF then estimates what's left
     pub fn integrate_with_bias(imu_data: &[TimeIMU], duration_ms: f64, bias: Option<&GyroBias>) -> TimeQuat {
-        if imu_data.is_empty() { return BTreeMap::new(); }
-        let mut out_quats = BTreeMap::new();
+        use rayon::prelude::*;
+        if imu_data.is_empty() { return TimeQuat::new(); }
         let sample_time = duration_ms / (imu_data.len() * 1000) as f64;
 
-        let num_samples = imu_data.len();
-
-        let has_magn = false; //imu_data.iter().any(|v| v.magn.is_some_and(|m| m != [0.0, 0.0, 0.0]));
-
-        let mut gyr = Vec::with_capacity(num_samples*3);
-        let mut acc = Vec::with_capacity(num_samples*3);
-        let mut mag = Vec::with_capacity(if has_magn { num_samples*3 } else { 0 });
-        let mut quat = Vec::with_capacity(num_samples*4);
-        for v in imu_data {
+        // 6D: gyro + accelerometer only. The magnetometer, when there's one, isn't used
+        let (gyr, acc): (Vec<[f64; 3]>, Vec<[f64; 3]>) = imu_data.par_iter().with_min_len(4096).map(|v| {
             let g = v.gyro.map(|g| GyroBias::remove(bias, v.timestamp_ms, &g)).unwrap_or_default();
-            // zero acc or mag (default) is ignored by VQF
+            // zero acc (default) is ignored by VQF
             let a = v.accl.unwrap_or_default();
-            gyr.extend([-g[1] * DEG2RAD, g[0] * DEG2RAD, g[2] * DEG2RAD]);
-            acc.extend([-a[1], a[0], a[2]]);
-            if has_magn {
-                let m = v.magn.unwrap_or_default();
-                mag.extend([-m[1], m[0], m[2]]);
-            }
-            quat.extend([1.0, 0.0, 0.0, 0.0]);
-        }
+            ([-g[1] * DEG2RAD, g[0] * DEG2RAD, g[2] * DEG2RAD], [-a[1], a[0], a[2]])
+        }).unzip();
 
         // Tweak parameters here, see parameter descriptions: https://github.com/dlaidig/vqf/blob/main/vqf/cpp/vqf.hpp#L37
         let params = vqf::VQFParams {
@@ -150,18 +136,9 @@ impl VQFIntegrator {
             tau_mag: 40.0,
             ..Default::default()
         };
-        if has_magn {
-            // 9D: gyro + accelerometer + magnetometer, the heading-corrected quaternion is the 9D output
-            vqf::offline_vqf(&gyr, &acc, Some(&mag), num_samples, sample_time, params, &mut Vec::new(), Some(&mut quat), Some(&mut Vec::new()), &mut Vec::new(), None, None, Some(&mut Vec::new()));
-        } else {
-            // 6D: gyro + accelerometer only.
-            vqf::offline_vqf(&gyr, &acc, None, num_samples, sample_time, params, &mut quat, None, None, &mut Vec::new(), None, None, None);
-        }
-        drop(gyr); drop(acc); drop(mag);
-        for (i, v) in imu_data.iter().enumerate() {
-            out_quats.insert((v.timestamp_ms * 1000.0) as i64, Quat64::from_quaternion(Quaternion::from_parts(quat[i*4], Vector3::new(quat[i*4+1], quat[i*4+2], quat[i*4+3]))));
-        }
-        out_quats
+        let quat = vqf::offline_vqf_6d(&gyr, &acc, sample_time, params);
+        drop(gyr); drop(acc);
+        imu_data.iter().zip(quat).map(|(v, q)| ((v.timestamp_ms * 1000.0) as i64, Quat64::from_quaternion(Quaternion::from_parts(q[0], Vector3::new(q[1], q[2], q[3]))))).collect()
     }
 }
 
@@ -171,8 +148,8 @@ impl VQFIntegrator {
 
 impl GyroIntegrator for SimpleGyroIntegrator {
     fn integrate(imu_data: &[TimeIMU], duration_ms: f64) -> TimeQuat {
-        if imu_data.is_empty() { return BTreeMap::new(); }
-        let mut quats = BTreeMap::new();
+        if imu_data.is_empty() { return TimeQuat::new(); }
+        let mut quats = TimeQuat::new();
         let mut orientation = UnitQuaternion::from_euler_angles(std::f64::consts::FRAC_PI_2, 0.0, 0.0);
 
         let sample_time_ms = duration_ms / imu_data.len() as f64;
@@ -205,8 +182,8 @@ impl GyroIntegrator for SimpleGyroIntegrator {
 
 impl GyroIntegrator for SimpleGyroAccelIntegrator {
     fn integrate(imu_data: &[TimeIMU], duration_ms: f64) -> TimeQuat {
-        if imu_data.is_empty() { return BTreeMap::new(); }
-        let mut quats = BTreeMap::new();
+        if imu_data.is_empty() { return TimeQuat::new(); }
+        let mut quats = TimeQuat::new();
         let mut orientation = UnitQuaternion::from_euler_angles(std::f64::consts::FRAC_PI_2, 0.0, 0.0);
 
         let sample_time_ms = duration_ms / imu_data.len() as f64;
@@ -255,9 +232,9 @@ impl GyroIntegrator for SimpleGyroAccelIntegrator {
 
 impl GyroIntegrator for MahonyIntegrator {
     fn integrate(imu_data: &[TimeIMU], duration_ms: f64) -> TimeQuat {
-        if imu_data.is_empty() { return BTreeMap::new(); }
+        if imu_data.is_empty() { return TimeQuat::new(); }
 
-        let mut quats = BTreeMap::new();
+        let mut quats = TimeQuat::new();
         let init_pos = UnitQuaternion::from_euler_angles(std::f64::consts::FRAC_PI_2, 0.0, 0.0);
         let sample_time_s = duration_ms / 1000.0 / imu_data.len() as f64;
 
@@ -301,9 +278,9 @@ impl GyroIntegrator for MahonyIntegrator {
 
 impl GyroIntegrator for MadgwickIntegrator {
     fn integrate(imu_data: &[TimeIMU], duration_ms: f64) -> TimeQuat {
-        if imu_data.is_empty() { return BTreeMap::new(); }
+        if imu_data.is_empty() { return TimeQuat::new(); }
 
-        let mut quats = BTreeMap::new();
+        let mut quats = TimeQuat::new();
         let init_pos = UnitQuaternion::from_euler_angles(std::f64::consts::FRAC_PI_2, 0.0, 0.0);
         let sample_time_s = duration_ms / 1000.0 / imu_data.len() as f64;
 

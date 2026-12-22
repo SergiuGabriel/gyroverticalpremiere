@@ -38,8 +38,10 @@ const DEG2RAD: f64 = std::f64::consts::PI / 180.0;
 
 pub type Quat64 = UnitQuaternion<f64>;
 pub type TimeIMU = telemetry_parser::util::IMUData;
-pub type TimeQuat = BTreeMap<i64, Quat64>; // key is timestamp_us
-pub type TimeVec = BTreeMap<i64, Vector3<f64>>; // key is timestamp_us
+// afterwedd: in sorted lists rather than `BTreeMap`s, with the same calls (`telemetry_parser::time_map`)
+pub use telemetry_parser::time_map::TimeMap;
+pub type TimeQuat = TimeMap<Quat64>; // key is timestamp_us
+pub type TimeVec = TimeMap<Vector3<f64>>; // key is timestamp_us
 
 #[derive(Default, Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FileLoadOptions {
@@ -166,6 +168,76 @@ pub struct MotionLookup {
 }
 impl MotionLookup {
     pub const ALL: Self = Self { segment: None, motion: i64::MIN..i64::MAX };
+}
+
+/// afterwedd: the metadata of the files parsed last, shared with the motion data that uses it. What nothing else uses
+/// anymore is kept up to `UNUSED_BYTES` of it, the files used last: it used to be all of it for as long as the program ran,
+/// gigabytes in a project of hundreds of clips
+static METADATA_CACHE: parking_lot::Mutex<MetadataCache> = parking_lot::Mutex::new(MetadataCache { files: Vec::new() });
+struct MetadataCache { files: Vec<(String, Arc<FileMetadata>)> }
+impl MetadataCache {
+    const UNUSED_BYTES: usize = 512 << 20;
+    fn get(&mut self, key: &str) -> Option<Arc<FileMetadata>> {
+        let i = self.files.iter().position(|x| x.0 == key)?;
+        let file = self.files.remove(i);
+        let md = file.1.clone();
+        self.files.push(file); // the last one used
+        Some(md)
+    }
+    #[allow(dead_code)]
+    fn put(&mut self, key: String, md: Arc<FileMetadata>) {
+        self.files.retain(|x| x.0 != key);
+        self.files.push((key, md));
+        let mut unused = 0;
+        for i in (0..self.files.len()).rev() {
+            if Arc::strong_count(&self.files[i].1) > 1 { continue; }
+            unused += self.files[i].1.approximate_size();
+            if unused > Self::UNUSED_BYTES { self.files.remove(i); }
+        }
+    }
+}
+
+/// afterwedd: the orientations integrated last, by what they were integrated from: the pieces of a clip cut on the timeline are
+/// an effect each, with the same motion data to integrate, and a clip's is integrated when it's loaded and again when its
+/// effect is set up. Shared (`Arc`s, never changed), and what nothing else uses anymore is kept up to `UNUSED_BYTES` of it
+static INTEGRATIONS: parking_lot::Mutex<Vec<(IntegratedFrom, Arc<Vec<TimeIMU>>, Arc<TimeQuat>)>> = parking_lot::Mutex::new(Vec::new());
+struct IntegratedFrom { file_metadata: std::sync::Weak<FileMetadata>, transforms: IMUTransforms, method: usize, duration_ms: u64 }
+impl PartialEq for IntegratedFrom {
+    fn eq(&self, other: &Self) -> bool {
+        self.file_metadata.ptr_eq(&other.file_metadata) && self.method == other.method && self.duration_ms == other.duration_ms && self.transforms == other.transforms
+    }
+}
+impl IntegratedFrom {
+    const UNUSED_BYTES: usize = 256 << 20;
+    fn integrated(&self) -> Option<(Arc<Vec<TimeIMU>>, Arc<TimeQuat>)> {
+        let mut all = INTEGRATIONS.lock();
+        let i = all.iter().position(|x| x.0 == *self)?;
+        let entry = all.remove(i);
+        let out = (entry.1.clone(), entry.2.clone());
+        all.push(entry); // the last one used
+        Some(out)
+    }
+    fn keep(self, raw_imu: Arc<Vec<TimeIMU>>, quaternions: Arc<TimeQuat>) {
+        let mut all = INTEGRATIONS.lock();
+        all.retain(|x| x.0 != self && x.0.file_metadata.strong_count() > 0);
+        all.push((self, raw_imu, quaternions));
+        let mut unused = 0;
+        for i in (0..all.len()).rev() {
+            if Arc::strong_count(&all[i].2) > 1 { continue; }
+            unused += all[i].1.len() * std::mem::size_of::<TimeIMU>() + all[i].2.len() * 40;
+            if unused > Self::UNUSED_BYTES { all.remove(i); }
+        }
+    }
+}
+
+/// afterwedd: whether the frame has any of the settings `parse_telemetry_file` takes from the first frame that has them
+/// (`recording_settings`), the same ones
+fn has_recording_settings(tag_map: &GroupedTagMap) -> bool {
+    let has = |group: GroupId, tags: &[TagId]| tag_map.get(&group).is_some_and(|map| tags.iter().any(|x| map.contains_key(x)));
+    has(GroupId::Exposure, &[TagId::ShutterAngle, TagId::ShutterSpeed, TagId::AutoExposureMode, TagId::Custom("ISOValue3".into()), TagId::ISOValue])
+        || has(GroupId::Colors, &[TagId::ColorPrimaries, TagId::CaptureGammaEquation, TagId::AutoWBMode, TagId::WhiteBalance])
+        || has(GroupId::Lens, &[TagId::IrisTStop, TagId::IrisFStop, TagId::FocalLength])
+        || has(GroupId::Autofocus, &[TagId::AutoFocusMode])
 }
 
 impl GyroSource {
@@ -423,17 +495,11 @@ impl GyroSource {
         Some((first, data.next_back().map_or(first, |(t, _)| *t)))
     }
 
-    pub fn parse_telemetry_file<T: Read + Seek, P: AsRef<std::path::Path>, F: Fn(f64)>(stream: &mut T, filesize: u64, path: P, options: &FileLoadOptions, size: (usize, usize), fps: f64, progress_cb: F, cancel_flag: Arc<AtomicBool>) -> Result<FileMetadata, crate::GyroflowCoreError> {
+    pub fn parse_telemetry_file<T: Read + Seek, P: AsRef<std::path::Path>, F: Fn(f64)>(stream: &mut T, filesize: u64, path: P, options: &FileLoadOptions, size: (usize, usize), fps: f64, progress_cb: F, cancel_flag: Arc<AtomicBool>) -> Result<Arc<FileMetadata>, crate::GyroflowCoreError> {
         // The video's frame times by their fingerprint (`FrameTimes::checksum`), not every one of them
         let frame_times = options.video_frame_times.as_ref().map(|t| t.checksum());
-        let key = format!("{}{:?}{frame_times:?}{size:?}{fps}", path.as_ref().display(), FileLoadOptions { video_frame_times: None, ..options.clone() });
-        static CACHE: RwLock<BTreeMap<String, FileMetadata>> = RwLock::new(BTreeMap::new());
-        {
-            let cache = CACHE.read();
-            if let Some(md) = cache.get(&key) {
-                return Ok(md.clone());
-            }
-        }
+        let key = format!("{}{:?}{frame_times:?}{size:?}{fps}{filesize}", path.as_ref().display(), FileLoadOptions { video_frame_times: None, ..options.clone() });
+        if let Some(md) = METADATA_CACHE.lock().get(&key) { return Ok(md); }
 
         let tpoptions = InputOptions {
             blackbox_gyro_only: true,
@@ -444,9 +510,15 @@ impl GyroSource {
                 TagFilter::EntireGroup(GroupId::Custom("FrameMetadata".into())),
                 TagFilter::SpecificTag(GroupId::Lens, TagId::Shading),
             ].into(),
+            // afterwedd: only what's read below of the frames after the first one
+            lean: Some(telemetry_parser::LeanTags { skip: sony::tag_not_used, complete: has_recording_settings }),
             ..Default::default()
         };
-        let mut input = Input::from_stream_with_options(stream, filesize, &path, progress_cb, cancel_flag, tpoptions)?;
+        // afterwedd: read from several threads where the parser can (Sony), each with its reads at their places in the file
+        let reader = telemetry_parser::parallel::reader().or_else(|| crate::filesystem::reader_at(&path.as_ref().to_string_lossy(), filesize));
+        let started = std::time::Instant::now();
+        let mut input = telemetry_parser::parallel::with_reader(reader, || Input::from_stream_with_options(stream, filesize, &path, progress_cb, cancel_flag, tpoptions))?;
+        log::info!("Metadata of {} read in {:?}", crate::filesystem::get_filename(&path.as_ref().to_string_lossy()), started.elapsed());
         // The motion data of another file than the video, which has no frames of the video's: its segments are the
         // video's, with the clocks of its table only when the table names this file as the log it was trimmed with
         if let Some(video_url) = options.video_url.as_deref() {
@@ -842,6 +914,7 @@ impl GyroSource {
         let mut original_sample_rate = sample_rate;
         let mut is_temp = sony::ISTemp::default();
         let mut mesh_cache = BTreeMap::new(); // mesh key -> table index, so the frames with the same mesh share one
+        let mut last_corrections = sony::LastCorrections::default();
         let is_red = input.camera_type() == "RED" || input.camera_type() == "RED RAW";
         let legacy_red_offset = options.project_version > 0 && options.project_version < 4;
         let (mut red_has_frames, mut red_clip_exposure) = (false, None);
@@ -899,12 +972,12 @@ impl GyroSource {
                         // The clip's metadata (the RED2 header), which the RED SDK defines as its first frame's
                         red_clip_exposure = red_exposure_ms(tag_map);
                     }
-                    sony::init_lens_profile(&mut md, &input, tag_map, size, info);
+                    sony::init_lens_profile(&mut md, &input, tag_map, size, info, &mut last_corrections);
                     if let Some(frame) = frame {
                         sony::stab_collect(&mut is_temp, tag_map, frame, fps);
                         // The correction is looked up by frame (`MeshCorrections::frame`): a frame the camera wrote no
                         // correction for has an empty one, a frame without the data is filled in below
-                        if let Some(mesh_frame) = sony::get_mesh_correction(tag_map, size, &mut md.mesh_correction, &mut mesh_cache) {
+                        if let Some(mesh_frame) = sony::get_mesh_correction(tag_map, size, &mut md.mesh_correction, &mut mesh_cache, &mut last_corrections) {
                             mesh_frames.set(frame, mesh_frame);
                         }
                     }
@@ -1019,11 +1092,11 @@ impl GyroSource {
             }
         }
 
+        let md = Arc::new(md);
         #[cfg(feature = "cache-gyro-metadata")]
-        {
-            let mut cache = CACHE.write();
-            cache.insert(key, md.clone());
-        }
+        METADATA_CACHE.lock().put(key, md.clone());
+        // afterwedd: a long clip's tags are millions of small pieces of memory, freed while the rest goes on
+        if input.samples.as_ref().is_some_and(|x| x.len() > 1000) { let _ = std::thread::Builder::new().spawn(move || drop(input)); }
 
         Ok(md)
     }
@@ -1048,7 +1121,7 @@ impl GyroSource {
         self.clear_offsets();
     }
 
-    pub fn load_from_telemetry(&mut self, telemetry: FileMetadata) {
+    pub fn load_from_telemetry(&mut self, telemetry: impl Into<Arc<FileMetadata>>) {
         match self.load_from_telemetry_unintegrated(telemetry) {
             Some(Integration::ApplyTransforms) => self.apply_transforms(),
             Some(Integration::Integrate) => self.integrate(),
@@ -1058,7 +1131,8 @@ impl GyroSource {
     /// `load_from_telemetry` without the integration it takes, which it returns for the caller to run: the shared motion
     /// data is integrated with its lock released (`integrate_shared`)
     #[must_use = "the motion data has to be integrated (`integrate_shared`)"]
-    pub fn load_from_telemetry_unintegrated(&mut self, mut telemetry: FileMetadata) -> Option<Integration> {
+    pub fn load_from_telemetry_unintegrated(&mut self, telemetry: impl Into<Arc<FileMetadata>>) -> Option<Integration> {
+        let mut telemetry: Arc<FileMetadata> = telemetry.into();
         // The video's duration, as `init_from_params` was given it, or as a caller set the clip's without it
         if self.video_duration_ms <= 0.0 { self.video_duration_ms = self.duration_ms; }
         if self.video_duration_ms <= 0.0 {
@@ -1067,7 +1141,8 @@ impl GyroSource {
         }
 
         self.clear();
-        sony::upgrade_legacy_metadata(&mut telemetry);
+        // Shared with the other effects on the file (`METADATA_CACHE`): copied only when there's something to change
+        if sony::is_legacy_metadata(&telemetry) { sony::upgrade_legacy_metadata(Arc::make_mut(&mut telemetry)); }
 
         self.imu_transforms.imu_orientation = telemetry.imu_orientation.clone();
 
@@ -1251,10 +1326,9 @@ impl GyroSource {
 
         let max_angles = crate::Smoothing::get_max_angles(&self.quaternions, &smoothed_quaternions, compute_params);
 
-        for (sq, q) in smoothed_quaternions.iter_mut().zip(self.quaternions.iter()) {
-            // rotation quaternion from smooth motion -> raw motion to counteract it
-            *sq.1 = sq.1.inverse() * q.1;
-        }
+        // rotation quaternion from smooth motion -> raw motion to counteract it
+        use rayon::prelude::*;
+        smoothed_quaternions.as_mut_slice().par_iter_mut().with_min_len(4096).zip(self.quaternions.as_slice().par_iter()).for_each(|(sq, q)| *sq = sq.inverse() * q);
         (smoothed_quaternions, max_angles)
     }
 
@@ -1263,15 +1337,21 @@ impl GyroSource {
     fn smooth_piece(&self, alg: &dyn SmoothingAlgorithm, horizon_lock: &super::smoothing::horizon::HorizonLock, quats: &TimeQuat, gravity_vectors: &Option<TimeVec>, duration_ms: f64, compute_params: &mut crate::ComputeParams) -> TimeQuat {
         let mut smoothed_quaternions = quats.clone();
 
-        for (ts, q) in smoothed_quaternions.iter_mut() {
-            use crate::KeyframeType;
-            let timestamp_ms = *ts as f64 / 1000.0;
+        use crate::KeyframeType;
+        let additional_rotation_at = |timestamp_ms: f64| {
             let additional_rotation_x = compute_params.keyframes.value_at_gyro_timestamp(&KeyframeType::AdditionalRotationX, timestamp_ms).unwrap_or(compute_params.additional_rotation.0) * DEG2RAD;
             let additional_rotation_y = compute_params.keyframes.value_at_gyro_timestamp(&KeyframeType::AdditionalRotationY, timestamp_ms).unwrap_or(compute_params.additional_rotation.1) * DEG2RAD;
             let additional_rotation_z = compute_params.keyframes.value_at_gyro_timestamp(&KeyframeType::AdditionalRotationZ, timestamp_ms).unwrap_or(compute_params.additional_rotation.2) * DEG2RAD;
-            let additional_rotation   = Quat64::from_euler_angles(additional_rotation_y, additional_rotation_x, additional_rotation_z);
-
-            *q *= additional_rotation;
+            Quat64::from_euler_angles(additional_rotation_y, additional_rotation_x, additional_rotation_z)
+        };
+        // afterwedd: the same rotation all through unless it's keyframed, and most of the time none
+        if [KeyframeType::AdditionalRotationX, KeyframeType::AdditionalRotationY, KeyframeType::AdditionalRotationZ].iter().any(|k| compute_params.keyframes.steady_value(k).is_none()) {
+            for (ts, q) in smoothed_quaternions.iter_mut() { *q *= additional_rotation_at(*ts as f64 / 1000.0); }
+        } else {
+            let additional_rotation = additional_rotation_at(0.0);
+            if additional_rotation != Quat64::identity() {
+                for q in smoothed_quaternions.values_mut() { *q *= additional_rotation; }
+            }
         }
 
         if true {
@@ -1470,6 +1550,20 @@ impl GyroSource {
     }
 
     pub fn apply_transforms(&mut self) {
+        // afterwedd: integrated before from the same readings, with the same settings (`INTEGRATIONS`)
+        let from = (matches!(self.integration_method, 1..=6) && self.segments.is_none() && !self.file_metadata.0.raw_imu.is_empty()).then(|| IntegratedFrom {
+            file_metadata: Arc::downgrade(&self.file_metadata.0),
+            transforms: self.imu_transforms.clone(),
+            method: self.integration_method,
+            duration_ms: self.duration_ms.to_bits(),
+        });
+        if let Some((raw_imu, quaternions)) = from.as_ref().and_then(|x| x.integrated()) {
+            self.raw_imu = raw_imu;
+            self.quaternions = quaternions;
+            self.apply_optical_correction();
+            return;
+        }
+
         let file_metadata = self.file_metadata.read();
         // In a video cut from recordings, the values interpolated across a part boundary as the parts are placed now
         // (`SegmentRanges::cut_values`): the reading's part has no reading of that sensor on that side
@@ -1523,9 +1617,11 @@ impl GyroSource {
             self.raw_imu = Default::default();
         }
 
-        drop(file_metadata);
-
         self.integrate();
+        // What `integrate` made, without what the optical correction makes of it
+        if let Some(from) = from && !self.optical_correction_applied && !self.motion_from_video {
+            from.keep(self.raw_imu.clone(), self.quaternions.clone());
+        }
     }
 
     /// Integrates the shared motion data `gyro` again (`integration`) on a copy, with the lock released, and puts the
@@ -1617,17 +1713,16 @@ impl GyroSource {
         let Some((first_ts, last_ts)) = bounds else { return Quat64::identity() };
         let lookup_ts = ((motion_ms * 1000.0).round() as i64).min(last_ts).max(first_ts);
 
-        if let Some(quat1) = quats.range(..=lookup_ts).next_back() {
-            if *quat1.0 == lookup_ts {
-                return *quat1.1;
-            }
-            if let Some(quat2) = quats.range(lookup_ts..).next() {
-                let time_delta = (quat2.0 - quat1.0) as f64;
-                let fract = (lookup_ts - quat1.0) as f64 / time_delta;
-                return quat1.1.slerp(quat2.1, fract);
-            }
-        }
-        Quat64::identity()
+        // afterwedd: the two orientations around it with one search
+        let i = quats.lower_bound(lookup_ts);
+        let (times, values) = (quats.times(), quats.as_slice());
+        let Some(&t2) = times.get(i) else { return Quat64::identity() };
+        if t2 == lookup_ts { return values[i]; }
+        let Some(before) = i.checked_sub(1) else { return Quat64::identity() };
+        let t1 = times[before];
+        let time_delta = (t2 - t1) as f64;
+        let fract = (lookup_ts - t1) as f64 / time_delta;
+        values[before].slerp(&values[i], fract)
     }
 
     pub fn      org_quat_at_timestamp(&self, timestamp_ms: f64) -> Quat64 { self.quat_at_video_time(&self.quaternions,          timestamp_ms) }
@@ -1665,7 +1760,7 @@ impl GyroSource {
     pub fn offset_at_frame(&self, frame: usize, timestamp_ms: f64) -> f64 { self.offset_at_video_timestamp_in(timestamp_ms, self.part_of_frame(frame)) }
     /// The orientations frame `frame` may be looked up in (`lookup_for_frame`): its own part's in a video cut from
     /// recordings, keyed by the motion data's time (µs), all of them otherwise
-    pub fn quaternions_of_frame(&self, frame: usize) -> std::collections::btree_map::Range<'_, i64, Quat64> { self.quaternions.range(self.lookup_for_frame(frame).motion) }
+    pub fn quaternions_of_frame(&self, frame: usize) -> telemetry_parser::time_map::Iter<'_, Quat64> { self.quaternions.range(self.lookup_for_frame(frame).motion) }
 
     pub fn offset_at_timestamp(offsets: &BTreeMap<i64, f64>, timestamp_ms: f64) -> f64 {
         match offsets.len() {

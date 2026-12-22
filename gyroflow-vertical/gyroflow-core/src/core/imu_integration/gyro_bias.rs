@@ -86,18 +86,34 @@ impl GyroBias {
         let count = if duration <= 1.5 * WINDOW_MS { 1 } else { (duration / (WINDOW_MS / 2.0)).round() as usize - 1 };
         let length = if count == 1 { duration } else { duration / (count + 1) as f64 * 2.0 };
 
-        let mut measured = Vec::with_capacity(count);
-        let mut prev = Vector3::zeros();
-        for k in 0..count {
+        let window = |k: usize| {
             let from = first + k as f64 * length / 2.0;
             let to = from + length;
             let a = imu.partition_point(|x| x.timestamp_ms < from);
             let b = imu.partition_point(|x| x.timestamp_ms <= to);
-            // The iterations start from the previous window's bias, it changes slowly
-            if let Some(bias) = estimate_window(&imu[a..b], prev) {
-                measured.push(((from + to) / 2.0, bias));
+            ((from + to) / 2.0, &imu[a..b])
+        };
+        // The iterations start from the previous window's bias, it changes slowly. afterwedd: in a clip of many windows, from
+        // the first one measured, so the windows are measured on several threads: what a window measures doesn't depend on
+        // where it starts from, but for the last decimals the iterations stop at
+        const ONE_AFTER_THE_OTHER: usize = 6;
+        let mut measured = Vec::with_capacity(count);
+        let mut prev = Vector3::zeros();
+        let mut next = 0;
+        while next < count && (count <= ONE_AFTER_THE_OTHER || measured.is_empty()) {
+            let (centre, imu) = window(next);
+            if let Some(bias) = estimate_window(imu, prev) {
+                measured.push((centre, bias));
                 prev = bias;
             }
+            next += 1;
+        }
+        {
+            use rayon::prelude::*;
+            measured.par_extend((next..count).into_par_iter().filter_map(|k| {
+                let (centre, imu) = window(k);
+                estimate_window(imu, prev).map(|bias| (centre, bias))
+            }));
         }
         // Each measurement takes the median of itself and its neighbours (`median_of_neighbours`); the windows that measured
         // nothing (the model didn't fit) are interpolated across

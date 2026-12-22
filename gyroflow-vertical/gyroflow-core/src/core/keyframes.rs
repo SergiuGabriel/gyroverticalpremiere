@@ -3,7 +3,7 @@
 
 use std::{ collections::BTreeMap, collections::btree_map::Entry, str::FromStr };
 use crate::gyro_source::GyroSource;
-use std::sync::{ Arc, Mutex }; // parking_lot::Mutex can't be used across catch_unwind
+use std::sync::Arc;
 
 macro_rules! define_keyframes {
     ($($name:ident, $color:literal, $text:literal, $format:expr,)*) => {
@@ -78,8 +78,12 @@ fn default_id() -> u32 { fastrand::u32(1..2147483640) }
 pub struct KeyframeManager {
     keyframes: BTreeMap<KeyframeType, BTreeMap<i64, Keyframe>>,
     gyro_offsets: BTreeMap<i64, f64>,
+    // afterwedd: called from any thread at once, not one at a time behind a lock: the zoom of every frame asks for values
     #[serde(skip)]
-    custom_provider: Option<Arc<Mutex<dyn FnMut(&KeyframeManager, &KeyframeType, f64) -> Option<f64> + Send + 'static>>>,
+    custom_provider: Option<Arc<dyn Fn(&KeyframeManager, &KeyframeType, f64) -> Option<f64> + Send + Sync + 'static>>,
+    /// afterwedd: `custom_provider`'s value of a type when it's the same at any time (`steady_value`)
+    #[serde(skip)]
+    custom_steady: Option<Arc<dyn Fn(&KeyframeManager, &KeyframeType) -> Option<Option<f64>> + Send + Sync + 'static>>,
     pub timestamp_scale: Option<f64>,
 }
 
@@ -114,8 +118,27 @@ impl KeyframeManager {
         timestamp_us
     }
 
-    pub fn set_custom_provider(&mut self, cb: impl FnMut(&KeyframeManager, &KeyframeType, f64) -> Option<f64> + Send + 'static) {
-        self.custom_provider = Some(Arc::new(Mutex::new(cb)));
+    pub fn set_custom_provider(&mut self, cb: impl Fn(&KeyframeManager, &KeyframeType, f64) -> Option<f64> + Send + Sync + 'static) {
+        self.custom_provider = Some(Arc::new(cb));
+        self.custom_steady = None;
+    }
+    /// afterwedd: tells what the custom provider gives for a type at any time, as `steady_value` returns it
+    pub fn set_custom_steady(&mut self, cb: impl Fn(&KeyframeManager, &KeyframeType) -> Option<Option<f64>> + Send + Sync + 'static) {
+        self.custom_steady = Some(Arc::new(cb));
+    }
+    /// afterwedd: what `value_at_video_timestamp` and `value_at_gyro_timestamp` give for `typ` when it's the same at any
+    /// time: `Some(Some(value))`, or `Some(None)` when the type has none. `None` when it may change over the clip. A host's
+    /// parameter that isn't keyframed is one keyframe here (the plugins'), and the smoothing would ask for it, and work out
+    /// what comes of it, for every orientation of the clip, thousands a second
+    pub fn steady_value(&self, typ: &KeyframeType) -> Option<Option<f64>> {
+        if self.custom_provider.is_some() {
+            if let Some(value) = self.custom_steady.as_ref().and_then(|x| x(self, typ))? { return Some(Some(value)); }
+        }
+        match self.keyframes.get(typ) {
+            Some(x) if x.len() > 1 => None,
+            Some(x) => Some(x.values().next().map(|x| x.value)),
+            None => Some(None),
+        }
     }
     pub fn set(&mut self, typ: &KeyframeType, mut timestamp_us: i64, value: f64) {
         let kf = Keyframe {
@@ -178,21 +201,13 @@ impl KeyframeManager {
     }
     pub fn is_keyframed(&self, typ: &KeyframeType) -> bool {
         if let Some(custom) = &self.custom_provider {
-            if let Ok(mut custom) = custom.lock() {
-                if let Some(_) = (*custom)(self, typ, 0.0) {
-                    return true;
-                }
-            }
+            if custom(self, typ, 0.0).is_some() { return true; }
         }
         self.is_keyframed_internally(typ)
     }
     pub fn value_at_video_timestamp(&self, typ: &KeyframeType, timestamp_ms: f64) -> Option<f64> {
         if let Some(custom) = &self.custom_provider {
-            if let Ok(mut custom) = custom.lock() {
-                if let Some(v) = (*custom)(self, typ, timestamp_ms * self.timestamp_scale.unwrap_or(1.0)) {
-                    return Some(v);
-                }
-            }
+            if let Some(v) = custom(self, typ, timestamp_ms * self.timestamp_scale.unwrap_or(1.0)) { return Some(v); }
         }
         let keyframes = self.keyframes.get(typ)?;
         match keyframes.len() {
@@ -397,5 +412,28 @@ mod tests {
         assert_eq!(kfs.len(), 2, "editing near an existing keyframe must not create a third one");
         assert_eq!(kfs.get(&5100).map(|k| k.value), Some(99.0), "the keyframe 110us away should have been updated");
         assert_eq!(kfs.get(&4000).map(|k| k.value), Some(10.0), "the keyframe 990us away must stay untouched");
+    }
+}
+
+/// afterwedd: a value over the orientations of a clip: the same all through, or one for each of them
+#[derive(Clone, Debug)]
+pub enum Track {
+    Steady(f64),
+    Each(Vec<f64>),
+}
+impl Track {
+    /// The value for the orientation `i`
+    #[inline]
+    pub fn at(&self, i: usize) -> f64 { match self { Self::Steady(v) => *v, Self::Each(v) => v[i] } }
+    pub fn steady(&self) -> Option<f64> { match self { Self::Steady(v) => Some(*v), Self::Each(_) => None } }
+}
+impl KeyframeManager {
+    /// afterwedd: `value_at_gyro_timestamp(typ, time).unwrap_or(default)` at the times `times` (µs, the motion data's)
+    pub fn track(&self, typ: &KeyframeType, default: f64, times: &[i64]) -> Track {
+        use rayon::prelude::*;
+        match self.steady_value(typ) {
+            Some(v) => Track::Steady(v.unwrap_or(default)),
+            None => Track::Each(times.par_iter().with_min_len(1024).map(|ts| self.value_at_gyro_timestamp(typ, *ts as f64 / 1000.0).unwrap_or(default)).collect()),
+        }
     }
 }

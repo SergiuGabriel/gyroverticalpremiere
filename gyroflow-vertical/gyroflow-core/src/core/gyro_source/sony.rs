@@ -13,7 +13,20 @@ use crate::stabilization::distortion_models::sony::{ Sony, MAX_SEGMENTS };
 
 pub mod breathing;
 
-pub fn init_lens_profile(md: &mut FileMetadata, input: &telemetry_parser::Input, tag_map: &GroupedTagMap, size: (usize, usize), info: &telemetry_parser::util::SampleInfo) {
+/// afterwedd: what the lens and the mesh corrections of the frame before came from, and what came of them. The camera writes
+/// both on every frame, and they're the same until the focus or the zoom moves: decoding them again took most of the time of
+/// loading a clip, and the decoded ones kept with every frame most of its memory
+#[derive(Default)]
+pub struct LastCorrections { lens: Option<LastLens>, mesh: Option<LastMesh> }
+type LensInputs = (Option<(u32, u32)>, Option<(f32, f32)>, Option<(u32, u32)>, Option<f32>);
+struct LastLens { raw: Vec<u8>, inputs: LensInputs, focal_length: f32, pixel_focal_length: (f32, f32), distortion_coefficients: Vec<f64> }
+struct LastMesh { mesh: Option<Vec<u8>>, focal_plane: Option<Vec<u8>>, crop_size: Option<(f32, f32)>, frame: Option<MeshFrame> }
+/// The bytes of a group's `Data` tag, as they're in the file
+fn raw_data(group: Option<&TagMap>) -> Option<&[u8]> {
+    match &group?.get(&TagId::Data)?.value { TagValue::Json(v) => Some(v.raw_data.as_slice()).filter(|x| !x.is_empty()), _ => None }
+}
+
+pub fn init_lens_profile(md: &mut FileMetadata, input: &telemetry_parser::Input, tag_map: &GroupedTagMap, size: (usize, usize), info: &telemetry_parser::util::SampleInfo, last: &mut LastCorrections) {
     if let Some(lmd) = tag_map.get(&GroupId::Custom("LensDistortion".into())) {
         let pixel_pitch    = tag_map.get(&GroupId::Imager).and_then(|x| x.get_t(TagId::PixelPitch)       as Option<&(u32, u32)>).cloned();
         let crop_size      = tag_map.get(&GroupId::Imager).and_then(|x| x.get_t(TagId::CaptureAreaSize)  as Option<&(f32, f32)>).cloned();
@@ -41,6 +54,19 @@ pub fn init_lens_profile(md: &mut FileMetadata, input: &telemetry_parser::Input,
 
         if let Some(enabled) = lmd.get_t(TagId::Enabled) as Option<&bool> {
             lens_compensation_enabled = *enabled;
+        }
+
+        let raw = raw_data(Some(lmd));
+        let inputs: LensInputs = (pixel_pitch, crop_size, sensor_size_px, tag_map.get(&GroupId::Lens).and_then(|x| x.get_t(TagId::FocalLength) as Option<&f32>).copied());
+        if let Some(last) = &last.lens && Some(last.raw.as_slice()) == raw && last.inputs == inputs && md.lens_profile.is_some() {
+            let timestamp_us = (info.timestamp_ms * 1000.0).round() as i64;
+            if let Some(lp) = md.lens_params.get_mut(&timestamp_us) {
+                lp.focal_length = Some(last.focal_length);
+                lp.pixel_focal_length = Some(last.pixel_focal_length);
+                lp.principal_point = principal_point;
+                lp.distortion_coefficients = last.distortion_coefficients.clone();
+            }
+            return;
         }
 
         if let Some(v) = lmd.get_t(TagId::Data) as Option<&serde_json::Value> {
@@ -142,6 +168,7 @@ pub fn init_lens_profile(md: &mut FileMetadata, input: &telemetry_parser::Input,
                 let n = lens_in_ray_angle.len().min(MAX_SEGMENTS);
                 let normalized = Sony::coefficients_from_lens_curve(&lens_in_ray_angle, sensor_height / n as f64 / f_meters);
 
+                last.lens = raw.map(|raw| LastLens { raw: raw.to_vec(), inputs, focal_length: focal_length_mm as f32, pixel_focal_length: (fx as f32, fy as f32), distortion_coefficients: normalized.clone() });
                 let timestamp_us = (info.timestamp_ms * 1000.0).round() as i64;
                 if let Some(lp) = md.lens_params.get_mut(&timestamp_us) {
                     lp.focal_length = Some(focal_length_mm as f32);
@@ -194,6 +221,25 @@ pub fn init_lens_profile(md: &mut FileMetadata, input: &telemetry_parser::Input,
 }
 
 
+/// afterwedd: the tags of a Sony frame (by their id in the file) that nothing here reads, of the frames after the first one
+/// (`telemetry_parser::LeanTags`). What's read: the frame rate and the sensor's dimensions, the lens's focal length, focus,
+/// iris and zoom ring, the IMU's readings and their timing, the imager, the stabilizers' positions, the lens and mesh
+/// corrections, and what the lens breathing is computed from (`breathing::Frame::parse`)
+pub fn tag_not_used(tag: u32) -> bool {
+    !matches!(tag,
+        0x8104 | 0x8105 | 0x8106 |
+        0x8000 | 0x8001 | 0x8002 | 0x8005 | 0x8008 | 0x800b |
+        0xe400..=0xe40f | 0xe410..=0xe416 | 0xe420..=0xe425 | 0xe42f |
+        0xe430..=0xe43e | 0xe440..=0xe44e | 0xe450 |
+        0xe501 | 0xe502 | 0xe504 | 0xe511..=0xe514 | 0xe516..=0xe51b | 0xe523..=0xe528 | 0xe52a | 0xe531 | 0xe533 | 0xe536 | 0xe537 | 0xe539
+    )
+}
+
+/// Whether `upgrade_legacy_metadata` has anything to change
+pub fn is_legacy_metadata(md: &FileMetadata) -> bool {
+    !md.legacy_mesh_correction.is_empty()
+        || (md.lens_profile.as_ref().and_then(|x| x.get("distortion_model")).and_then(|x| x.as_str()) == Some("sony") && md.lens_params.values().any(|x| x.distortion_coefficients.len() == 6))
+}
 /// Fixes up per-frame data from project files written by older Gyroflow versions
 pub fn upgrade_legacy_metadata(md: &mut FileMetadata) {
     upgrade_legacy_lens_params(md);
@@ -714,7 +760,26 @@ const MESH_RESIDUAL_GRID: usize = 33;
 /// capture area and focal plane table. An empty frame (`MeshFrame::is_empty`) when the camera wrote neither, `None`
 /// when the metadata doesn't tell: no capture area, or a mesh that can't be used. `video_size` is the video's, which
 /// the capture area is resized to: the refinement decision is made in its pixels
-pub fn get_mesh_correction(tag_map: &GroupedTagMap, video_size: (usize, usize), meshes: &mut MeshCorrections, cache: &mut BTreeMap<u32, u32>) -> Option<MeshFrame> {
+pub fn get_mesh_correction(tag_map: &GroupedTagMap, video_size: (usize, usize), meshes: &mut MeshCorrections, cache: &mut BTreeMap<u32, u32>, last: &mut LastCorrections) -> Option<MeshFrame> {
+    // afterwedd: the frame before's, with this one's place on the sensor, when the camera wrote the same
+    let mesh_raw = raw_data(tag_map.get(&GroupId::Custom("MeshCorrection".into())));
+    let focal_plane_raw = raw_data(tag_map.get(&GroupId::Custom("FocalPlaneDistortion".into())));
+    let imager = tag_map.get(&GroupId::Imager);
+    let crop_size = imager.and_then(|x| x.get_t(TagId::CaptureAreaSize) as Option<&(f32, f32)>).copied();
+    let crop_origin = imager.and_then(|x| x.get_t(TagId::CaptureAreaOrigin) as Option<&(f32, f32)>).copied()?;
+    let known = mesh_raw.is_some() || focal_plane_raw.is_some();
+    if known && let Some(last) = &last.mesh && last.mesh.as_deref() == mesh_raw && last.focal_plane.as_deref() == focal_plane_raw && last.crop_size == crop_size {
+        let mut frame = last.frame.clone();
+        if let Some(frame) = frame.as_mut().filter(|f| !f.is_empty()) { frame.crop_origin = (crop_origin.0 as f64, crop_origin.1 as f64); }
+        return frame;
+    }
+    let frame = read_mesh_correction(tag_map, video_size, meshes, cache);
+    if known {
+        last.mesh = Some(LastMesh { mesh: mesh_raw.map(|x| x.to_vec()), focal_plane: focal_plane_raw.map(|x| x.to_vec()), crop_size, frame: frame.clone() });
+    }
+    frame
+}
+fn read_mesh_correction(tag_map: &GroupedTagMap, video_size: (usize, usize), meshes: &mut MeshCorrections, cache: &mut BTreeMap<u32, u32>) -> Option<MeshFrame> {
     let mesh_group = tag_map.get(&GroupId::Custom("MeshCorrection".into()));
     let focal_plane_group = tag_map.get(&GroupId::Custom("FocalPlaneDistortion".into()));
     let crop_origin = tag_map.get(&GroupId::Imager).and_then(|x| x.get_t(TagId::CaptureAreaOrigin) as Option<&(f32, f32)>).cloned()?;
@@ -869,11 +934,16 @@ fn build_mesh_table(mesh_data: &serde_json::Value, size: (f64, f64), divisions: 
     }
     append_row_coefficients(&mut mesh, divisions, size.0);
     mesh[0] = mesh.len() as f64;
+    let patched = splines::with_patches(&mesh);
 
     // The inverse on the same grid: where every node position comes from through the camera's mesh
     let step = (size.0 / (divisions.0 - 1) as f64, size.1 / (divisions.1 - 1) as f64);
     let grid: Vec<(f64, f64)> = (0..divisions.1).flat_map(|y| (0..divisions.0).map(move |x| (step.0 * x as f64, step.1 * y as f64))).collect();
-    let inverted: Option<Vec<(f64, f64)>> = grid.into_par_iter().map(|(x, y)| inverse_interpolate_mesh(x, y, size, &mesh).ok()).collect();
+    let inverted: Option<Vec<(f64, f64)>> = if splines::has_patches(&patched) {
+        grid.into_iter().map(|(x, y)| invert_patches(x, y, size, &patched).or_else(|| inverse_interpolate_mesh(x, y, size, &patched).ok())).collect()
+    } else {
+        grid.into_par_iter().map(|(x, y)| inverse_interpolate_mesh(x, y, size, &mesh).ok()).collect()
+    };
     let Some(inverted) = inverted else {
         log::error!("Mesh correction: the mesh could not be inverted");
         return None;
@@ -887,7 +957,7 @@ fn build_mesh_table(mesh_data: &serde_json::Value, size: (f64, f64), divisions: 
     append_row_coefficients(&mut inv_mesh, divisions, size.0);
     inv_mesh[0] = inv_mesh.len() as f64;
 
-    let residual = inverse_residual(&mesh, &inv_mesh, size);
+    let residual = inverse_residual(&patched, &splines::with_patches(&inv_mesh), size);
     let video_px_per_sensor_px = if video_size.0 > 0 && video_size.1 > 0 && crop_size.0 > 0.0 && crop_size.1 > 0.0 {
         (video_size.0 as f64 / crop_size.0 as f64).max(video_size.1 as f64 / crop_size.1 as f64)
     } else {
@@ -899,10 +969,34 @@ fn build_mesh_table(mesh_data: &serde_json::Value, size: (f64, f64), divisions: 
         refinement: if refine { mesh.iter().map(|x| *x as f32).collect() } else { Vec::new() },
         inverse: inv_mesh.iter().map(|x| *x as f32).collect(),
         forward: mesh,
+        ..Default::default()
     })
 }
 
+/// afterwedd: where the mesh `block` (with its patches) takes to `(x, y)`: Newton's steps from there, with the mesh's
+/// derivatives. A hundredth of the evaluations `inverse_interpolate_mesh`'s search takes, to a closer position. `None` when
+/// they don't settle within a millionth of a pixel, for that search to find it
+fn invert_patches(x: f64, y: f64, size: (f64, f64), block: &[f64]) -> Option<(f64, f64)> {
+    let (mut px, mut py) = (x, y);
+    for _ in 0..20 {
+        let [value, by_x, by_y] = splines::interpolate_patches(block, size, px, py);
+        let (ex, ey) = (value.0 - x, value.1 - y);
+        if ex.abs().max(ey.abs()) < 1e-9 { return Some((px, py)); }
+        let det = by_x.0 * by_y.1 - by_y.0 * by_x.1;
+        if !(det.abs() > 1e-6) { return None; }
+        px -= (by_y.1 * ex - by_y.0 * ey) / det;
+        py -= (by_x.0 * ey - by_x.1 * ex) / det;
+        if !(px.is_finite() && py.is_finite()) || (px - x).abs() > size.0 || (py - y).abs() > size.1 { return None; }
+    }
+    let [value, ..] = splines::interpolate_patches(block, size, px, py);
+    ((value.0 - x).abs().max((value.1 - y).abs()) < 1e-6).then_some((px, py))
+}
+
 pub fn interpolate_mesh(x: f64, y: f64, size: (f64, f64), mesh: &[f64]) -> Vector2<f64> {
+    if splines::has_patches(mesh) {
+        let [value, ..] = splines::interpolate_patches(mesh, size, x, y);
+        return Vector2::new(value.0, value.1);
+    }
     let grid_spline = splines::BivariateSpline::new(mesh[1] as usize, mesh[2] as usize);
     Vector2::new(
         grid_spline.interpolate(size.0, size.1, mesh, 0, x, y),

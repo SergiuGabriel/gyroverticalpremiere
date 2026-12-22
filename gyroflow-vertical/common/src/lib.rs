@@ -797,10 +797,18 @@ impl GyroflowPluginBaseInstance {
             providers.retain(|(x, _)| x.strong_count() > 0 && !std::ptr::eq(x.as_ptr(), Arc::as_ptr(&stab.keyframes)));
             providers.push((Arc::downgrade(&stab.keyframes), kparams.clone()));
         }
-        stab.keyframes.write().set_custom_provider(move |kf, typ, timestamp_ms| -> Option<f64> {
+        let steady_params = kparams.clone();
+        let mut keyframes = stab.keyframes.write();
+        keyframes.set_custom_provider(move |kf, typ, timestamp_ms| -> Option<f64> {
             let params = kparams.read();
             if params.use_gyroflows_keyframes && kf.is_keyframed_internally(typ) { return None; }
             params.cached_keyframes.value_at_video_timestamp(typ, timestamp_ms)
+        });
+        // afterwedd: a parameter without keyframes is the same all through the clip
+        keyframes.set_custom_steady(move |kf, typ| -> Option<Option<f64>> {
+            let params = steady_params.read();
+            if params.use_gyroflows_keyframes && kf.is_keyframed_internally(typ) { return Some(None); }
+            params.cached_keyframes.steady_value(typ)
         });
     }
     /// The parameters whose values over time `cache_keyframes` caches for the stabilization: the keyframe type of each,
@@ -1119,7 +1127,16 @@ impl GyroflowPluginBaseInstance {
         }
 
         let key = Self::stab_key(params)?;
-        let cloned = manager_cache.lock().get(&key).map(Arc::clone);
+        // afterwedd: the global cache holds the last few. This instance's own, when it's out of there, is the same one:
+        // going back to a clip shown a while ago doesn't load it again
+        let cloned = {
+            let mut cache = manager_cache.lock();
+            cache.get(&key).cloned().or_else(|| {
+                let own = self.managers.get(&key).cloned()?;
+                cache.put(key.clone(), own.clone());
+                Some(own)
+            })
+        };
         let stab = if let Some(stab) = cloned {
             // First used by this instance: its own, set up before the instance was restored, or shared with the instances
             // copied with it, which set it up

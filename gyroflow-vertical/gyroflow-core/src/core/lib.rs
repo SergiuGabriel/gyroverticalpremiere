@@ -432,7 +432,7 @@ impl StabilizationManager {
         let capture_rate = Self::capture_frame_rate(md.frame_rate, self.params.read().fps, exact_rate);
         if md.detected_source.as_ref().map(|v| v.starts_with("GoPro ")).unwrap_or_default() {
             // If gopro reports rolling shutter value, it already applied it, ie. the video is already corrected
-            md.frame_readout_time = None;
+            Arc::make_mut(&mut md).frame_readout_time = None;
         }
 
         // The profile of the database the file names (a .gcsv `lensprofile`, a Gyroflow protobuf `lens_profile`), set up
@@ -469,22 +469,22 @@ impl StabilizationManager {
                         log::info!("Using horizontal rolling shutter correction");
                         if rot == 90 {
                             self.params.write().frame_readout_direction = ReadoutDirection::RightToLeft;
-                            md.imu_orientation = Some("xYz".into());
+                            Arc::make_mut(&mut md).imu_orientation = Some("xYz".into());
                         } else {
                             self.params.write().frame_readout_direction = ReadoutDirection::LeftToRight;
-                            md.imu_orientation = Some("Xyz".into());
+                            Arc::make_mut(&mut md).imu_orientation = Some("Xyz".into());
                         }
                     }
                     if rot == 180 {
                         self.params.write().frame_readout_direction = ReadoutDirection::BottomToTop;
-                        md.imu_orientation = Some("YXz".into());
+                        Arc::make_mut(&mut md).imu_orientation = Some("YXz".into());
                     }
                 }
             }
             self.params.write().frame_readout_time = md.frame_readout_time.unwrap_or_default();
         } else {
             log::info!("Not a main video, clearing {} per-frame offsets", md.per_frame_time_offsets.len());
-            md.per_frame_time_offsets.clear();
+            if !md.per_frame_time_offsets.is_empty() { Arc::make_mut(&mut md).per_frame_time_offsets.clear(); }
         }
         let camera_id = md.camera_identifier.clone();
         if !cancel_flag.load(SeqCst) {

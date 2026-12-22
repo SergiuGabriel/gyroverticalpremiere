@@ -542,7 +542,13 @@ impl FrameTransform {
         // fov = 1 see it too. What the compensation makes of it is the zoom above
         let breathing = file_metadata.lens_breathing_at(frame).map(|b| (b, b.focal_at_centre())).filter(|(_, c)| c.is_finite() && *c > 0.0);
 
+        // afterwedd: the points of a horizontal edge are read out at the same time (of a vertical one with a horizontal
+        // readout), and those are half of the frame's outline: a point's rotation is the one before it's when it's of the
+        // same row
+        let mut same_row: Option<(f32, (Matrix3<f64>, f32))> = None;
         let rotations_breathing: Vec<(Matrix3<f64>, f32)> = points_iter.iter().map(|&(x, y)| {
+            let row = if params.frame_readout_direction.is_horizontal() { x } else { y };
+            if let Some((r, rotation)) = &same_row && r.to_bits() == row.to_bits() { return *rotation; }
             let quat_time = if frame_readout_time.abs() > 0.0 {
                 start_ts + row_readout_time * if params.frame_readout_direction.is_horizontal() { x } else { y } as f64
             } else {
@@ -575,6 +581,7 @@ impl FrameTransform {
                 let k = b.focal_at_row(Self::sensor_row(params, readout_pos, b.crop_y as f64, b.crop_h as f64)) / centre;
                 if k.is_finite() && k > 0.0 { bz = k as f32; }
             }
+            same_row = Some((row, (p, bz)));
             (p, bz)
         }).collect();
         let rotations: Vec<Matrix3<f64>> = rotations_breathing.iter().map(|x| x.0).collect();
@@ -586,8 +593,10 @@ impl FrameTransform {
                 params.width  as f64 / is.crop_area.2 as f64 / is.pixel_pitch.0 as f64,
                 params.height as f64 / is.crop_area.3 as f64 / is.pixel_pitch.1 as f64,
             );
-            Some(points_iter.iter().map(|&(_x, y)| {
-                let y = map_coord(y as f64, 0.0, params.height as f64, is.crop_area.1 as f64, is.crop_area.1 as f64 + is.crop_area.3 as f64);
+            let mut same_row: Option<(f32, (f32, f32, f32, f32, f32))> = None;
+            Some(points_iter.iter().map(|&(_x, row)| {
+                if let Some((r, shift)) = &same_row && r.to_bits() == row.to_bits() { return *shift; }
+                let y = map_coord(row as f64, 0.0, params.height as f64, is.crop_area.1 as f64, is.crop_area.1 as f64 + is.crop_area.3 as f64);
                 let s = is.ibis_spline.interpolate(y + is.offset).unwrap_or_default();
                 let sx = s.x * is_scale.0;
                 let sy = s.y * is_scale.1;
@@ -597,7 +606,9 @@ impl FrameTransform {
                 let ox = o.x * is_scale.0;
                 let oy = o.y * is_scale.1;
 
-                (sx as f32, sy as f32, ra.to_radians() as f32, ox as f32, oy as f32)
+                let shift = (sx as f32, sy as f32, ra.to_radians() as f32, ox as f32, oy as f32);
+                same_row = Some((row, shift));
+                shift
             }).collect())
         } else {
             None

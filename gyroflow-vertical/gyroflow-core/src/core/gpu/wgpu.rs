@@ -24,7 +24,77 @@ pub enum WgpuError {
 enum PipelineType {
     None,
     Render(wgpu::RenderPipeline),
-    Compute(wgpu::ComputePipeline)
+    Compute(wgpu::ComputePipeline),
+    Direct(Direct)
+}
+
+/// afterwedd: a frame straight from the host's buffer to the host's buffer (`undistort_direct` in the kernel), without the two
+/// textures and the copies in and out of them. The host's buffers are others for every frame, so they're bound as they come
+struct Direct {
+    nodes: wgpu::ComputePipeline,
+    pixels: wgpu::ComputePipeline,
+    /// The pixels the nodes don't tell, made when a frame may have some
+    rest: std::sync::OnceLock<wgpu::ComputePipeline>,
+    shader: wgpu::ShaderModule,
+    pipeline_layout: wgpu::PipelineLayout,
+    constants: Vec<(&'static str, f64)>,
+    layout: wgpu::BindGroupLayout,
+    coeffs: wgpu::Buffer,
+    buf_nodes: wgpu::Buffer,
+    /// The output of the tests, which have their frames in the host memory
+    #[allow(dead_code)]
+    own_output: Option<wgpu::Buffer>
+}
+impl Direct {
+    /// Whether the frames can be rendered so: on an Apple GPU, whose memory the host's buffers are in, from any place in them
+    fn supports(adapter: &Adapter, buffers: &Buffers, format: wgpu::TextureFormat, params: &KernelParams) -> bool {
+        let format_ok = matches!(format, wgpu::TextureFormat::Rgba32Float | wgpu::TextureFormat::Rgba16Float);
+        // Not with a digital lens, whose warps have kinks
+        if !format_ok || params.interpolation != 8 || (params.flags & (8 | 2 | 1)) != 0 { return false; }
+        match (&buffers.input.data, &buffers.output.data) {
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            (BufferSource::MetalBuffer { .. }, BufferSource::MetalBuffer { .. }) => {
+                let bytes = if format == wgpu::TextureFormat::Rgba32Float { 16 } else { 8 };
+                adapter.get_info().name.starts_with("Apple") && buffers.input.texture_copy && buffers.output.texture_copy
+                    && buffers.input.size.2 % 64 == 0 && buffers.output.size.2 % bytes == 0
+                    && std::env::var("GYROFLOW_NO_DIRECT").unwrap_or_default().is_empty()
+            },
+            (BufferSource::Cpu { .. }, BufferSource::Cpu { .. }) => { let _ = adapter; std::env::var("GYROFLOW_TEST_DIRECT").is_ok() },
+            _ => false
+        }
+    }
+    /// The nodes across and down an output of this size (`nodes_in_row` in the kernel)
+    fn nodes_of(size: (usize, usize)) -> (usize, usize) { (size.0.div_ceil(4) + 1, size.1.div_ceil(4) + 1) }
+
+    fn pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, entry_point: &str, constants: &[(&str, f64)]) -> wgpu::ComputePipeline {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            module,
+            entry_point: Some(entry_point),
+            label: None,
+            layout: Some(layout),
+            compilation_options: wgpu::PipelineCompilationOptions { constants, zero_initialize_workgroup_memory: false },
+            cache: Default::default()
+        })
+    }
+
+    /// Whether every pixel of the output has a place in the source image, by the four corners: the lens's field is a cone
+    /// around its axis, and what a rectilinear output shows of it is convex. Then the nodes tell all of them
+    fn all_inside(itm: &crate::stabilization::FrameTransform) -> bool {
+        let k = &itm.kernel_params;
+        if k.lens_correction_amount < 1.0 || k.output_projection != 0 || (k.flags & 2048) != 0 || k.background_mode == 3 { return false; }
+        if !(k.field_limit > 0.0) { return true; }
+        let stretch = if k.input_horizontal_stretch > 0.01 { 1.0 / k.input_horizontal_stretch } else { 1.0 };
+        let limit = k.field_limit - 0.02; // a degree for the rows between the ones looked at
+        let last = itm.matrices.len() - 1;
+        [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)].iter().all(|(x, y)| {
+            let n = ((x * k.output_width as f32 + k.translation2d[0]) * k.fov / (k.f[0] * stretch), (y * k.output_height as f32 + k.translation2d[1]) * k.fov / (k.f[1] * stretch));
+            [0, last / 2, last].iter().all(|&row| {
+                let m = &itm.matrices[row];
+                let v: [f32; 3] = std::array::from_fn(|i| n.0 * m[i * 3] + n.1 * m[i * 3 + 1] + m[i * 3 + 2]);
+                v[0].hypot(v[1]).atan2(v[2]) < limit
+            })
+        })
+    }
 }
 
 pub struct WgpuWrapper  {
@@ -363,6 +433,7 @@ impl WgpuWrapper {
             let default_digital_lens = "fn digital_undistort_point(uv: vec2<f32>) -> vec2<f32> { return uv; }
                                         fn digital_distort_point  (uv: vec2<f32>) -> vec2<f32> { return uv; }";
             lens_model_functions.push_str(digital_lens.as_ref().map(|x| x.wgsl_functions()).unwrap_or(default_digital_lens));
+            for i in 1..=6 { lens_model_functions = lens_model_functions.replace(&format!("params.k{i}"), &format!("params.k[{}]", i - 1)); }
             kernel = kernel.replace("LENS_MODEL_FUNCTIONS;", &lens_model_functions);
             kernel = kernel.replace("SCALAR", wgpu_format.1);
             // The partial correction's 2D polish is for a lens with terms that aren't radial only: the others' solve along
@@ -378,10 +449,12 @@ impl WgpuWrapper {
             }
 
             let backend = adapter.get_info().backend;
-            let in_texture = init_texture(&device, backend, &buffers.input, wgpu_format.0, true);
-            let out_texture = init_texture(&device, backend, &buffers.output, wgpu_format.0, false);
+            let direct = Direct::supports(&adapter, buffers, wgpu_format.0, params);
+            let in_memory = matches!(buffers.input.data, BufferSource::Cpu { .. });
+            let in_texture = if direct && !in_memory { TextureHolder::default() } else { init_texture(&device, backend, &buffers.input, wgpu_format.0, true) };
+            let out_texture = if direct { TextureHolder::default() } else { init_texture(&device, backend, &buffers.output, wgpu_format.0, false) };
 
-            let uses_textures = in_texture.wgpu_texture.is_some();
+            let uses_textures = direct || in_texture.wgpu_texture.is_some();
             if uses_textures {
                 while let Some(pos) = kernel.find("{buffer_input}") {
                     kernel.replace_range(pos..kernel.find("{/buffer_input}").unwrap() + 15, "");
@@ -391,12 +464,27 @@ impl WgpuWrapper {
                     kernel.replace_range(pos..kernel.find("{/texture_input}").unwrap() + 16, "");
                 }
             }
+            if direct {
+                let (pixel, bytes, value) = if wgpu_format.0 == wgpu::TextureFormat::Rgba32Float { ("vec4<f32>", "16", "vec4<f32>") } else { ("vec2<u32>", "8", "pack_half") };
+                kernel = kernel.replace("OUT_PIXEL_VALUE", value).replace("OUT_PIXEL_BYTES", bytes).replace("OUT_PIXEL", pixel);
+            } else if let Some(pos) = kernel.find("{direct}") {
+                kernel.replace_range(pos..kernel.find("{/direct}").unwrap() + 9, "");
+            }
             // log::info!("Using kernel: {kernel}");
 
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let desc = wgpu::ShaderModuleDescriptor {
                 source: wgpu::ShaderSource::Wgsl(Cow::Owned(kernel)),
                 label: None
-            });
+            };
+            // afterwedd: wgpu clamps every index of every read, and counts the turns of every loop, which also keeps the
+            // compiler from unrolling them. The kernel's indices are always in range: the rows, the coefficients and the mesh's
+            // cells are clamped to theirs, and the texels to the source rect. Not with a drawing, whose place isn't, and not for
+            // a buffer as the input, whose rect is the host's
+            let shader = if uses_textures && !drawing_enabled {
+                unsafe { device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) }
+            } else {
+                device.create_shader_module(desc)
+            };
 
             let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as i32;
             let padding = (align - output_stride % align) % align;
@@ -410,7 +498,23 @@ impl WgpuWrapper {
             let buf_coeffs  = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&crate::stabilization::COEFFS), usage: wgpu::BufferUsages::STORAGE });
             let buf_mesh_data = device.create_buffer(&wgpu::BufferDescriptor { size: (crate::gyro_source::splines::MAX_BUFFER_SIZE * std::mem::size_of::<f32>()).max(4096) as _, usage: BufferUsages::STORAGE | BufferUsages::COPY_DST, label: None, mapped_at_creation: false });
 
-            let bind_group_layout = if uses_textures {
+            let bind_group_layout = if direct {
+                let buffer = |binding: u32, ty: wgpu::BufferBindingType, size: usize| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: wgpu::BufferSize::new(size as _) }, count: None };
+                let read = wgpu::BufferBindingType::Storage { read_only: true };
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    entries: &[
+                        buffer(0, wgpu::BufferBindingType::Uniform, std::mem::size_of::<KernelParams>()),
+                        buffer(1, read, params_size as usize),
+                        buffer(2, read, crate::stabilization::COEFFS.len() * std::mem::size_of::<f32>()),
+                        buffer(3, read, 4096),
+                        buffer(4, read, drawing_len),
+                        wgpu::BindGroupLayoutEntry { binding: 5, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+                        buffer(6, wgpu::BufferBindingType::Storage { read_only: false }, out_size as usize),
+                        buffer(7, wgpu::BufferBindingType::Storage { read_only: false }, 8),
+                    ],
+                    label: None,
+                })
+            } else if uses_textures {
                 let sample_type = match wgpu_format.1 {
                     "f32" => wgpu::TextureSampleType::Float { filterable: false },
                     "u32" => wgpu::TextureSampleType::Uint,
@@ -458,7 +562,29 @@ impl WgpuWrapper {
                 ..Default::default()
             };
 
-            let pipeline = if uses_textures {
+            let pipeline = if direct {
+                let constants = vec![
+                    ("100", params.interpolation       as f64),
+                    ("101", params.pix_element_count   as f64),
+                    ("102", params.bytes_per_pixel     as f64),
+                    ("103", params.flags               as f64),
+                    ("104", buffers.output.size.0      as f64),
+                    ("105", buffers.output.size.1      as f64),
+                ];
+                let nodes = Direct::nodes_of((buffers.output.size.0, buffers.output.size.1));
+                PipelineType::Direct(Direct {
+                    nodes:  Direct::pipeline(&device, &pipeline_layout, &shader, "undistort_nodes",  &constants),
+                    pixels: Direct::pipeline(&device, &pipeline_layout, &shader, "undistort_direct", &constants),
+                    rest: Default::default(),
+                    buf_nodes: device.create_buffer(&wgpu::BufferDescriptor { size: (nodes.0 * nodes.1 * 8) as _, usage: BufferUsages::STORAGE, label: None, mapped_at_creation: false }),
+                    own_output: in_memory.then(|| device.create_buffer(&wgpu::BufferDescriptor { size: out_size, usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC, label: None, mapped_at_creation: false })),
+                    coeffs: buf_coeffs.clone(),
+                    layout: bind_group_layout,
+                    pipeline_layout: pipeline_layout.clone(),
+                    shader: shader.clone(),
+                    constants
+                })
+            } else if uses_textures {
                 PipelineType::Render(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: None,
                     layout: Some(&pipeline_layout),
@@ -499,7 +625,7 @@ impl WgpuWrapper {
             };
 
             let bind_group = match &pipeline {
-                PipelineType::None => None,
+                PipelineType::None | PipelineType::Direct(_) => None,
                 PipelineType::Render(p) => {
                     Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: None,
@@ -555,6 +681,24 @@ impl WgpuWrapper {
         }
     }
 
+    /// The host's buffers of a frame as `undistort_direct` takes them: the input as a texture over it, the output as it is
+    fn direct_frame(&self, direct: &Direct, buffers: &Buffers) -> Option<(wgpu::Texture, wgpu::Buffer)> {
+        match (&buffers.input.data, &buffers.output.data) {
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            (BufferSource::MetalBuffer { buffer: input, .. }, BufferSource::MetalBuffer { buffer: output, .. }) => {
+                let (w, h) = (buffers.input.size.0 as u32, buffers.input.size.1 as u32);
+                let Some(texture) = super::wgpu_interop_metal::create_metal_texture_from_buffer(*input, w, h, buffers.input.size.2 as u32, self.pixel_format, objc2_metal::MTLTextureUsage::ShaderRead) else {
+                    log::error!("Failed to create a Metal texture over the input buffer!");
+                    return None;
+                };
+                let texture = super::wgpu_interop_metal::create_texture_from_metal(&self.device, objc2::rc::Retained::as_ptr(&texture) as *mut std::ffi::c_void, w, h, self.pixel_format, wgpu::TextureUsages::TEXTURE_BINDING);
+                Some((texture, super::wgpu_interop_metal::create_buffer_from_metal(&self.device, *output, self.out_size, BufferUsages::STORAGE)))
+            },
+            (BufferSource::Cpu { .. }, BufferSource::Cpu { .. }) => Some((self.in_texture.wgpu_texture.clone()?, direct.own_output.clone()?)),
+            _ => None
+        }
+    }
+
     pub fn undistort_image(&self, buffers: &mut Buffers, itm: &crate::stabilization::FrameTransform, drawing_buffer: &[u8]) -> bool {
         let matrices = bytemuck::cast_slice(&itm.matrices);
 
@@ -565,7 +709,10 @@ impl WgpuWrapper {
 
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
 
-        let _temp_texture = handle_input_texture(&self.device, &buffers.input, &self.queue, &mut encoder, &self.in_texture, self.pixel_format, self.padded_out_stride);
+        let direct = matches!(self.pipeline, PipelineType::Direct(_));
+        let _temp_texture = if direct && !matches!(buffers.input.data, BufferSource::Cpu { .. }) { None } else {
+            handle_input_texture(&self.device, &buffers.input, &self.queue, &mut encoder, &self.in_texture, self.pixel_format, self.padded_out_stride)
+        };
 
         if self.params_size < matrices.len() as u64    { log::error!("Buffer size mismatch! {} vs {}", self.params_size, matrices.len()); return false; }
 
@@ -582,6 +729,43 @@ impl WgpuWrapper {
 
         match &self.pipeline {
             PipelineType::None => { },
+            PipelineType::Direct(d) => {
+                let Some((input, output)) = self.direct_frame(d, buffers) else { return false; };
+                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &d.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: self.buf_params.as_ref().unwrap().as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: self.buf_matrices.as_ref().unwrap().as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: d.coeffs.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: self.buf_mesh_data.as_ref().unwrap().as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 4, resource: self.buf_drawing.as_ref().unwrap().as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&input.create_view(&wgpu::TextureViewDescriptor::default())) },
+                        wgpu::BindGroupEntry { binding: 6, resource: output.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 7, resource: d.buf_nodes.as_entire_binding() },
+                    ],
+                });
+                {
+                    let nodes = Direct::nodes_of((buffers.output.size.0, buffers.output.size.1));
+                    let (w, h) = (buffers.output.size.0 as u32, buffers.output.size.1 as u32);
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+                    cpass.set_bind_group(0, &bind_group, &[]);
+                    cpass.set_pipeline(&d.nodes);
+                    cpass.dispatch_workgroups((nodes.0 as u32).div_ceil(8), (nodes.1 as u32).div_ceil(4), 1);
+                    cpass.set_pipeline(&d.pixels);
+                    cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+                    if !Direct::all_inside(itm) {
+                        cpass.set_pipeline(d.rest.get_or_init(|| Direct::pipeline(&self.device, &d.pipeline_layout, &d.shader, "undistort_rest", &d.constants)));
+                        cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+                    }
+                }
+                if d.own_output.is_some() {
+                    // The staging buffer's rows are padded
+                    for y in 0..buffers.output.size.1 as u64 {
+                        encoder.copy_buffer_to_buffer(&output, y * buffers.output.size.2 as u64, self.staging_buffer.as_ref().unwrap(), y * self.padded_out_stride as u64, buffers.output.size.2 as u64);
+                    }
+                }
+            },
             PipelineType::Compute(p) => {
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
                 cpass.set_pipeline(p);
@@ -612,7 +796,9 @@ impl WgpuWrapper {
             }
         }
 
-        let _temp_texture2 = handle_output_texture(&self.device, &buffers.output, &self.queue, &mut encoder, &self.out_texture, self.pixel_format, self.staging_buffer.as_ref().unwrap(), self.padded_out_stride);
+        let _temp_texture2 = if direct { None } else {
+            handle_output_texture(&self.device, &buffers.output, &self.queue, &mut encoder, &self.out_texture, self.pixel_format, self.staging_buffer.as_ref().unwrap(), self.padded_out_stride)
+        };
 
         let sub_index = self.queue.submit(Some(encoder.finish()));
 
@@ -670,6 +856,10 @@ impl WgpuWrapper {
                         let _ = self.device.poll(wgpu::PollType::Poll); // frees what finished, never blocks
                         return true;
                     }
+                }
+                if direct {
+                    let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(sub_index), timeout: None });
+                    return true;
                 }
                 handle_output_texture_post(&self.device, &buffers.output, &self.out_texture, self.pixel_format, sub_index);
             }

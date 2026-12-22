@@ -961,6 +961,15 @@ fn can_be_replaced(path: &Path) -> std::io::Result<()> {
     OpenOptions::new().access_mode(DELETE.0).share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0).open(path).map(drop)
 }
 
+/// afterwedd: reads at any place of the file `url` from several threads (`telemetry_parser::parallel`), when it's a regular
+/// file of the size `size`
+pub fn reader_at(url: &str, size: u64) -> Option<std::sync::Arc<dyn telemetry_parser::parallel::ReadAt>> {
+    if cfg!(target_os = "android") || size == 0 { return None; }
+    let file = File::open(url_to_path(url)).ok()?;
+    let md = file.metadata().ok()?;
+    (md.is_file() && md.len() == size).then(|| std::sync::Arc::new(file) as _)
+}
+
 pub fn path_to_url(path: &str) -> String {
     fn inner(mut path: &str) -> Result<String> {
         if path.is_empty() { return Ok(String::new()) }

@@ -22,7 +22,7 @@ struct KernelParams {
     background:    vec4<f32>, // 16
     f:             vec2<f32>, // 8 - focal length in pixels
     c:             vec2<f32>, // 16 - lens center
-    k1: vec4<f32>, k2: vec4<f32>, k3: vec4<f32>, k4: vec4<f32>, k5: vec4<f32>, k6: vec4<f32>, // 16 x 6 - distortion coefficients
+    k:  array<vec4<f32>, 6>, // 16 x 6 - distortion coefficients (`params.k1` .. `params.k6` in the lens models' functions)
     fov:           f32, // 4
     field_limit:   f32, // 8 - the largest ray angle the lens model can be asked for, in radians
     lens_correction_amount:   f32, // 12
@@ -52,9 +52,11 @@ struct KernelParams {
 }
 
 @group(0) @binding(0) @fragment var<uniform> params: KernelParams;
-@group(0) @binding(1) @fragment var<storage, read> matrices: array<f32>;
-@group(0) @binding(2) @fragment var<storage, read> coeffs: array<f32>;
-@group(0) @binding(3) @fragment var<storage, read> mesh_data: array<f32>;
+// afterwedd: the module is compiled without wgpu's bounds checks (`WgpuWrapper::new`), so nothing here may read past the
+// end of a buffer. The buffers are read four values at a time
+@group(0) @binding(1) @fragment var<storage, read> matrices: array<vec4<f32>>; // four per row
+@group(0) @binding(2) @fragment var<storage, read> coeffs: array<vec4<f32>>;
+@group(0) @binding(3) @fragment var<storage, read> mesh_data: array<vec4<f32>>;
 @group(0) @binding(4) @fragment var<storage, read> drawing: array<u32>;
 // {texture_input}
 @group(0) @binding(5) @fragment var input_texture: texture_2d<SCALAR>;
@@ -68,6 +70,9 @@ LENS_MODEL_FUNCTIONS;
 
 const INTER_BITS: u32 = 5u;
 const INTER_TAB_SIZE: i32 = 32; // (1u << INTER_BITS);
+
+fn coeff(i: i32) -> f32 { return coeffs[i >> 2u][i & 3]; }
+fn mesh(i: i32) -> f32 { return mesh_data[i >> 2u][i & 3]; }
 
 fn draw_pixel(in_pix: vec4<f32>, x: u32, y: u32, isInput: bool) -> vec4<f32> {
     if (!bool(flags & 8)) { // Drawing not enabled
@@ -86,9 +91,8 @@ fn draw_pixel(in_pix: vec4<f32>, x: u32, y: u32, isInput: bool) -> vec4<f32> {
         let alpha = (data & 0x06u) >> 1u;
         let stage = data & 1u;
         if (((stage == 0u && isInput) || (stage == 1u && !isInput)) && color < 11u) {
-            let color_offs = 448u + (color * 4u);
-            let colorf = vec4<f32>(coeffs[color_offs], coeffs[color_offs + 1u], coeffs[color_offs + 2u], coeffs[color_offs + 3u]) * params.max_pixel_value;
-            let alphaf = coeffs[492u + alpha];
+            let colorf = coeffs[112u + color] * params.max_pixel_value;
+            let alphaf = coeffs[123u][alpha];
             pix = colorf * alphaf + pix * (1.0 - alphaf);
             pix.w = colorf.w;
         }
@@ -209,6 +213,18 @@ fn bc2(x_param: f32) -> f32 {
 }
 ////////////////////////////// EWA (Elliptical Weighted Average) CubicBC sampling //////////////////////////////
 
+// Eight texels of a row from `at`, with the coefficients `x0` and `x1`
+fn row8(at: vec2<i32>, x0: vec4<f32>, x1: vec4<f32>) -> vec4<f32> {
+    return read_input_at(at)                    * x0.x
+         + read_input_at(at + vec2<i32>(1, 0)) * x0.y
+         + read_input_at(at + vec2<i32>(2, 0)) * x0.z
+         + read_input_at(at + vec2<i32>(3, 0)) * x0.w
+         + read_input_at(at + vec2<i32>(4, 0)) * x1.x
+         + read_input_at(at + vec2<i32>(5, 0)) * x1.y
+         + read_input_at(at + vec2<i32>(6, 0)) * x1.z
+         + read_input_at(at + vec2<i32>(7, 0)) * x1.w;
+}
+
 fn sample_input_at(uv_param: vec2<f32>, jac: vec4<f32>) -> vec4<f32> {
     var uv = uv_param;
     let fix_range = bool(flags & 1);
@@ -251,13 +267,11 @@ fn sample_input_at(uv_param: vec2<f32>, jac: vec4<f32>) -> vec4<f32> {
         }
         sum /= sum_div;
     } else {
+        let taps = i32(interpolation);
         let shift = (interpolation >> 2u) + 1u;
-        var indices: array<i32, 6> = array<i32, 6>(0, 64, 192, 0, 0, 0);
-        let ind = indices[interpolation >> 2u];
-        var offsets: array<f32, 6> = array<f32, 6>(0.0, 1.0, 3.0, 0.0, 0.0, 0.0);
-        let offset = offsets[interpolation >> 2u];
+        let ind = select(select(0, 64, taps == 4), 192, taps == 8);
 
-        uv = uv - offset;
+        uv = uv - select(select(0.0, 1.0, taps == 4), 3.0, taps == 8);
 
         let sx0 = i32(round(uv.x * f32(INTER_TAB_SIZE)));
         let sy0 = i32(round(uv.y * f32(INTER_TAB_SIZE)));
@@ -268,22 +282,48 @@ fn sample_input_at(uv_param: vec2<f32>, jac: vec4<f32>) -> vec4<f32> {
         let coeffs_x = i32(ind + ((sx0 & (INTER_TAB_SIZE - 1)) << shift));
         let coeffs_y = i32(ind + ((sy0 & (INTER_TAB_SIZE - 1)) << shift));
 
-        for (var yp: i32 = 0; yp < i32(interpolation); yp = yp + 1) {
-            if (sy + yp >= params.source_rect.y && sy + yp < params.source_rect.y + params.source_rect.w) {
-                var xsum = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-                for (var xp: i32 = 0; xp < i32(interpolation); xp = xp + 1) {
-                    var pixel: vec4<f32>;
-                    if (sx + xp >= params.source_rect.x && sx + xp < params.source_rect.x + params.source_rect.z) {
-                        pixel = read_input_at(vec2<i32>(sx + xp, sy + yp));
-                        pixel = draw_pixel(pixel, u32(sx + xp), u32(sy + yp), true);
-                    } else {
-                        pixel = bg;
-                    }
-                    xsum = xsum + (pixel * coeffs[coeffs_x + xp]);
-                }
-                sum = sum + xsum * coeffs[coeffs_y + yp];
+        // afterwedd: all of the window in the picture, as it is for nearly every pixel: no test on each of its texels
+        if (!bool(flags & 8) && sx >= params.source_rect.x && sx + taps <= params.source_rect.x + params.source_rect.z &&
+                                sy >= params.source_rect.y && sy + taps <= params.source_rect.y + params.source_rect.w) {
+            if (interpolation == 8u) {
+                let x0 = coeffs[coeffs_x >> 2u]; let x1 = coeffs[(coeffs_x >> 2u) + 1];
+                let y0 = coeffs[coeffs_y >> 2u]; let y1 = coeffs[(coeffs_y >> 2u) + 1];
+                let at = vec2<i32>(sx, sy);
+                sum = row8(at,                    x0, x1) * y0.x
+                    + row8(at + vec2<i32>(0, 1), x0, x1) * y0.y
+                    + row8(at + vec2<i32>(0, 2), x0, x1) * y0.z
+                    + row8(at + vec2<i32>(0, 3), x0, x1) * y0.w
+                    + row8(at + vec2<i32>(0, 4), x0, x1) * y1.x
+                    + row8(at + vec2<i32>(0, 5), x0, x1) * y1.y
+                    + row8(at + vec2<i32>(0, 6), x0, x1) * y1.z
+                    + row8(at + vec2<i32>(0, 7), x0, x1) * y1.w;
             } else {
-                sum = sum + bg * coeffs[coeffs_y + yp];
+                for (var yp: i32 = 0; yp < taps; yp = yp + 1) {
+                    var xsum = vec4<f32>(0.0);
+                    for (var xp: i32 = 0; xp < taps; xp = xp + 1) {
+                        xsum += read_input_at(vec2<i32>(sx + xp, sy + yp)) * coeff(coeffs_x + xp);
+                    }
+                    sum += xsum * coeff(coeffs_y + yp);
+                }
+            }
+        } else {
+            for (var yp: i32 = 0; yp < taps; yp = yp + 1) {
+                if (sy + yp >= params.source_rect.y && sy + yp < params.source_rect.y + params.source_rect.w) {
+                    var xsum = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+                    for (var xp: i32 = 0; xp < taps; xp = xp + 1) {
+                        var pixel: vec4<f32>;
+                        if (sx + xp >= params.source_rect.x && sx + xp < params.source_rect.x + params.source_rect.z) {
+                            pixel = read_input_at(vec2<i32>(sx + xp, sy + yp));
+                            pixel = draw_pixel(pixel, u32(sx + xp), u32(sy + yp), true);
+                        } else {
+                            pixel = bg;
+                        }
+                        xsum = xsum + (pixel * coeff(coeffs_x + xp));
+                    }
+                    sum = sum + xsum * coeff(coeffs_y + yp);
+                } else {
+                    sum = sum + bg * coeff(coeffs_y + yp);
+                }
             }
         }
     }
@@ -299,79 +339,32 @@ fn sample_input_at(uv_param: vec2<f32>, jac: vec4<f32>) -> vec4<f32> {
     );
 }
 
-const GRID_SIZE: i32 = 9;
-var<private> a: array<f32, GRID_SIZE>; var<private> b: array<f32, GRID_SIZE>; var<private> c: array<f32, GRID_SIZE>; var<private> d: array<f32, GRID_SIZE>;
-var<private> alpha: array<f32, GRID_SIZE>; var<private> mu: array<f32, GRID_SIZE>; var<private> z: array<f32, GRID_SIZE>;
+// afterwedd: the mesh as the polynomial of `x` and `y` that its splines are inside a cell, 32 coefficients per cell made
+// once per mesh (`splines::with_patches`, every mesh the kernels get has them), instead of solving a spline through the
+// nine rows for every pixel. The block's place is a multiple of four (`splines::MESH_PATCHES`, the focal plane table's
+// count is even), past its first and last rows it goes on straight, and past the rows' ends as their last polynomials do
+const MESH_CELLS: f32 = 8.0;
+const MESH_PATCHES: i32 = 820;
+fn interpolate_mesh(base: i32, size: vec2<f32>, pos: vec2<f32>) -> vec2<f32> {
+    let i = clamp(floor(MESH_CELLS * pos.x / size.x), 0.0, MESH_CELLS - 1.0);
+    let y = clamp(pos.y, 0.0, size.y);
+    let j = clamp(floor(MESH_CELLS * y / size.y), 0.0, MESH_CELLS - 1.0);
+    let dx = pos.x - size.x * i / MESH_CELLS;
+    let dy = y     - size.y * j / MESH_CELLS;
 
-fn cubic_spline_coefficients(mesh: ptr<function, array<f32, GRID_SIZE>>, step: i32, offset: i32, size: f32) {
-    const n: i32 = GRID_SIZE;
-    let h = size / f32(n - 1);
-    let inv_h = 1.0 / h;
-    let three_inv_h = 3.0 * inv_h;
-    let h_over_3 = h / 3.0;
-    let inv_3h = 1.0 / (3.0 * h);
-    for (var i = 0; i < n; i++) { a[i] = (*mesh)[(i + offset) * step]; }
-    for (var i = 1; i < n - 1; i++) {alpha[i] = three_inv_h * (a[i + 1] - 2.0 * a[i] + a[i - 1]); }
+    // `C[axis][p][q]`, the coefficients of `dx^p dy^q`
+    let o = ((base + MESH_PATCHES) >> 2u) + (i32(j) * 8 + i32(i)) * 8;
+    let cx = mesh_data[o]     + dx * (mesh_data[o + 1] + dx * (mesh_data[o + 2] + dx * mesh_data[o + 3]));
+    let cy = mesh_data[o + 4] + dx * (mesh_data[o + 5] + dx * (mesh_data[o + 6] + dx * mesh_data[o + 7]));
 
-    mu[0] = 0.0;
-    z[0] = 0.0;
-
-    for (var i = 1; i < n - 1; i++) {
-        mu[i] = 1.0 / (4.0 - mu[i - 1]);
-        z[i] = (alpha[i] * inv_h - z[i - 1]) * mu[i];
+    var ret = vec2<f32>(cx.x + dy * (cx.y + dy * (cx.z + dy * cx.w)),
+                        cy.x + dy * (cy.y + dy * (cy.z + dy * cy.w)));
+    let past = pos.y - y;
+    if (past != 0.0) {
+        ret += past * vec2<f32>(cx.y + dy * (2.0 * cx.z + dy * 3.0 * cx.w),
+                                cy.y + dy * (2.0 * cy.z + dy * 3.0 * cy.w));
     }
-
-    c[n - 1] = 0.0;
-
-    for (var j = n - 2; j >= 0; j--) {
-        c[j] = z[j] - mu[j] * c[j + 1];
-        b[j] = (a[j + 1] - a[j]) * inv_h - h_over_3 * (c[j + 1] + 2.0 * c[j]);
-        d[j] = (c[j + 1] - c[j]) * inv_3h;
-    }
-}
-
-fn cubic_spline_interpolate2(n: i32, x: f32, size: f32) -> f32 {
-    if (x <= 0.0) {
-        return a[0] + b[0] * x;
-    }
-    if (x >= size) {
-        let h = size / f32(n - 1);
-        let slope = b[n - 2] + 2.0 * c[n - 2] * h + 3.0 * d[n - 2] * h * h;
-        return a[n - 1] + slope * (x - size);
-    }
-
-    let i = u32(max(0.0, min(f32(n - 2), (f32(n - 1) * x / size))));
-    let dx = x - size * f32(i) / f32(n - 1);
-    return a[i] + b[i] * dx + c[i] * dx * dx + d[i] * dx * dx * dx;
-}
-
-fn bivariate_spline_interpolate(base: i32, size_x: f32, size_y: f32, mesh_offset: i32, n: i32, x: f32, y: f32) -> f32 {
-    var intermediate_values: array<f32, GRID_SIZE>;
-
-    let i = i32(max(0.0, min(f32(GRID_SIZE - 2), (f32(GRID_SIZE - 1) * x / size_x))));
-    let dx = x - size_x * f32(i) / f32(GRID_SIZE - 1);
-    let dx2 = dx * dx;
-    let block_ = GRID_SIZE * 4;
-    let offs = base + 9 + GRID_SIZE * GRID_SIZE * 2 + (block_ * GRID_SIZE * mesh_offset) + i;
-
-    for (var j = 0; j < GRID_SIZE; j++) {
-        intermediate_values[j] = mesh_data[offs + (GRID_SIZE * 0) + (j * block_)]
-                               + mesh_data[offs + (GRID_SIZE * 1) + (j * block_)] * dx
-                               + mesh_data[offs + (GRID_SIZE * 2) + (j * block_)] * dx2
-                               + mesh_data[offs + (GRID_SIZE * 3) + (j * block_)] * dx2 * dx;
-        // cubic_spline_coefficients(mesh[9 + mesh_offset..], 2, (j * GRID_SIZE), size_x);
-        // intermediate_values[j] = cubic_spline_interpolate1(aa, bb, cc, dd, GRID_SIZE, x, size_x);
-    }
-
-    cubic_spline_coefficients(&intermediate_values, 1, 0, size_y);
-    return cubic_spline_interpolate2(GRID_SIZE, y, size_y);
-}
-
-fn interpolate_mesh(base: i32, width: f32, height: f32, pos: vec2<f32>) -> vec2<f32> {
-    return vec2<f32>(
-        bivariate_spline_interpolate(base, width, height, 0, GRID_SIZE, pos.x, pos.y),
-        bivariate_spline_interpolate(base, width, height, 1, GRID_SIZE, pos.x, pos.y)
-    );
+    return ret;
 }
 
 // The pipeline carries a ray as an angle vector: |.| is the angle from the axis in radians, the direction
@@ -474,11 +467,25 @@ fn ray_to_dir(ray: vec2<f32>) -> vec3<f32> {
     return vec3<f32>(ray * (sin(theta) / theta), cos(theta));
 }
 
-fn rotate_and_distort(ray: vec2<f32>, idx: u32, f: vec2<f32>, c: vec2<f32>, k1: vec4<f32>, k2: vec4<f32>, k3: vec4<f32>) -> vec2<f32> {
-    let d = ray_to_dir(ray);
-    var _x = (d.x * matrices[idx + 0u]) + (d.y * matrices[idx + 1u]) + (d.z * matrices[idx + 2u]) + params.translation3d.x;
-    var _y = (d.x * matrices[idx + 3u]) + (d.y * matrices[idx + 4u]) + (d.z * matrices[idx + 5u]) + params.translation3d.y;
-    var _w = (d.x * matrices[idx + 6u]) + (d.y * matrices[idx + 7u]) + (d.z * matrices[idx + 8u]) + params.translation3d.z;
+// A row's matrix, nine values, and after them the sensor's and the lens's shift and roll, and the breathing (`FrameTransform::at_timestamp`)
+struct Row { m0: vec4<f32>, m1: vec4<f32>, m2: vec4<f32>, m3: vec4<f32> }
+fn row_at(i: u32) -> Row { return Row(matrices[i * 4u], matrices[i * 4u + 1u], matrices[i * 4u + 2u], matrices[i * 4u + 3u]); }
+// afterwedd: the one of a place between two rows, for the nodes (`undistort_nodes`)
+fn row_between(y: f32) -> Row {
+    let last = u32(max(params.matrix_count - 1, 0));
+    let at = clamp(y, 0.0, f32(last));
+    let i = u32(at);
+    let t = at - f32(i);
+    let a = row_at(i); let b = row_at(min(i + 1u, last));
+    return Row(mix(a.m0, b.m0, t), mix(a.m1, b.m1, t), mix(a.m2, b.m2, t), mix(a.m3, b.m3, t));
+}
+
+// Where the ray of direction `d` (`ray_to_dir`) lands on the source image, with a row's matrix
+fn rotate_and_distort(d: vec3<f32>, row: Row) -> vec2<f32> {
+    let m0 = row.m0; let m1 = row.m1; let m2 = row.m2; let m3 = row.m3;
+    var _x = (d.x * m0.x) + (d.y * m0.y) + (d.z * m0.z) + params.translation3d.x;
+    var _y = (d.x * m0.w) + (d.y * m1.x) + (d.z * m1.y) + params.translation3d.y;
+    var _w = (d.x * m1.z) + (d.y * m1.w) + (d.z * m2.x) + params.translation3d.z;
 
     {
         let rxy = length(vec2<f32>(_x, _y));
@@ -500,27 +507,27 @@ fn rotate_and_distort(ray: vec2<f32>, idx: u32, f: vec2<f32>, c: vec2<f32>, k1: 
 
         var uv = distort_point(_x, _y, _w);
         // Focus breathing: this row's magnification of the source image
-        if (matrices[idx + 14u] > 0.0) { uv *= matrices[idx + 14u]; }
-        uv *= f;
+        if (m3.z > 0.0) { uv *= m3.z; }
+        uv *= params.f;
 
-        if (bool(flags & 256) && (matrices[idx + 9] != 0.0 || matrices[idx + 10] != 0.0 || matrices[idx + 11] != 0.0 || matrices[idx + 12] != 0.0 || matrices[idx + 13] != 0.0)) {
+        if (bool(flags & 256) && (m2.y != 0.0 || m2.z != 0.0 || m2.w != 0.0 || m3.x != 0.0 || m3.y != 0.0)) {
             // The camera applies the sensor roll before the sensor/lens shift, so undo the shift first and then the roll
-            let ang_rad = matrices[idx + 11];
+            let ang_rad = m2.w;
             let cos_a = cos(-ang_rad);
             let sin_a = sin(-ang_rad);
-            let shifted = vec2<f32>(uv.x - matrices[idx + 9] + matrices[idx + 12], uv.y - matrices[idx + 10] + matrices[idx + 13]);
+            let shifted = vec2<f32>(uv.x - m2.y + m3.x, uv.y - m2.z + m3.y);
             uv = vec2<f32>(
                 cos_a * shifted.x - sin_a * shifted.y,
                 sin_a * shifted.x + cos_a * shifted.y
             );
         }
 
-        uv += c;
+        uv += params.c;
 
-        if (bool(flags & 512) && mesh_data[0] > 10.0) {
-            let mesh_size = vec2<f32>(mesh_data[3], mesh_data[4]);
-            let origin    = vec2<f32>(mesh_data[5], mesh_data[6]);
-            let crop_size = vec2<f32>(mesh_data[7], mesh_data[8]);
+        if (bool(flags & 512) && mesh_data[0].x > 10.0) {
+            let mesh_size = vec2<f32>(mesh_data[0].w, mesh_data[1].x);
+            let origin    = vec2<f32>(mesh_data[1].y, mesh_data[1].z);
+            let crop_size = vec2<f32>(mesh_data[1].w, mesh_data[2].x);
 
             if (bool(flags & 128)) { uv.y = f32(params.height) - uv.y; } // framebuffer inverted
 
@@ -528,15 +535,15 @@ fn rotate_and_distort(ray: vec2<f32>, idx: u32, f: vec2<f32>, c: vec2<f32>, k1: 
             uv.y = map_coord(uv.y, 0.0, f32(params.height), origin.y, origin.y + crop_size.y);
 
             let q = uv;
-            uv = interpolate_mesh(0, mesh_size.x, mesh_size.y, q);
+            uv = interpolate_mesh(0, mesh_size, q);
             // The 9x9 inverse mesh is only approximate for large warps, refine against the camera's forward mesh (fwd(p) = q).
             // The block is only there when the mesh needs it (sony::MESH_REFINE_THRESHOLD_PX), and a first correction that
             // is already tiny leaves nothing for a second one (sony::MESH_REFINE_SKIP_PX, squared here)
-            let o = i32(mesh_data[0]);
-            let fwd = o + 4 + 2 * i32(max(mesh_data[o], 0.0));
-            if (i32(arrayLength(&mesh_data)) > fwd + 9 && mesh_data[fwd] > 10.0) {
+            let o = i32(mesh_data[0].x);
+            let fwd = o + 4 + 2 * i32(max(mesh(o), 0.0));
+            if (i32(arrayLength(&mesh_data)) * 4 > fwd + 9 && mesh(fwd) > 10.0) {
                 for (var it = 0; it < 2; it++) {
-                    let delta = q - interpolate_mesh(fwd, mesh_size.x, mesh_size.y, uv);
+                    let delta = q - interpolate_mesh(fwd, mesh_size, uv);
                     uv += delta;
                     if (dot(delta, delta) < 0.0625) { break; }
                 }
@@ -549,13 +556,13 @@ fn rotate_and_distort(ray: vec2<f32>, idx: u32, f: vec2<f32>, c: vec2<f32>, k1: 
         }
 
         // FocalPlaneDistortion
-        if (bool(flags & 1024) && mesh_data[0] > 0.0 && mesh_data[u32(mesh_data[0])] > 0.0) {
-            let o = u32(mesh_data[0]); // offset to focal plane distortion data
+        if (bool(flags & 1024) && mesh_data[0].x > 0.0 && mesh(i32(mesh_data[0].x)) > 0.0) {
+            let o = i32(mesh_data[0].x); // offset to focal plane distortion data
 
-            let mesh_size = vec2<f32>(mesh_data[3], mesh_data[4]);
-            let origin    = vec2<f32>(mesh_data[5], mesh_data[6]);
-            let crop_size = vec2<f32>(mesh_data[7], mesh_data[8]);
-            let stblz_grid = select(mesh_size.y / 8.0, mesh_data[o + 2], mesh_data[o + 2] > 0.0); // band height comes with the table
+            let mesh_size = vec2<f32>(mesh_data[0].w, mesh_data[1].x);
+            let origin    = vec2<f32>(mesh_data[1].y, mesh_data[1].z);
+            let crop_size = vec2<f32>(mesh_data[1].w, mesh_data[2].x);
+            let stblz_grid = select(mesh_size.y / 8.0, mesh(o + 2), mesh(o + 2) > 0.0); // band height comes with the table
 
             if (bool(flags & 128)) { uv.y = f32(params.height) - uv.y; } // framebuffer inverted
 
@@ -569,7 +576,7 @@ fn rotate_and_distort(ray: vec2<f32>, idx: u32, f: vec2<f32>, c: vec2<f32>, k1: 
             var shift = vec2<f32>(0.0, 0.0);
             for (var j = 0u; j < 8u; j++) {
                 let w = select(select(0.0, delta, j == idx2), stblz_grid, j < idx2);
-                shift += vec2<f32>(mesh_data[o + 4 + j * 2 + 0], mesh_data[o + 4 + j * 2 + 1]) * w;
+                shift += vec2<f32>(mesh(o + 4 + i32(j) * 2), mesh(o + 5 + i32(j) * 2)) * w;
             }
             uv -= shift;
 
@@ -590,7 +597,21 @@ fn rotate_and_distort(ray: vec2<f32>, idx: u32, f: vec2<f32>, c: vec2<f32>, k1: 
     return vec2<f32>(-99999.0, -99999.0);
 }
 
+// The size of the input frame, turned by the input rotation
+fn turned_size() -> vec2<f32> {
+    let size = vec2<f32>(f32(params.width), f32(params.height));
+    if (params.input_rotation == 0.0) { return size; }
+    return abs(round(rotate_point(size, params.input_rotation * (3.14159265359 / 180.0), vec2<f32>(0.0, 0.0), vec2<f32>(0.0, 0.0))));
+}
+
 fn undistort_coord(position: vec2<f32>) -> vec2<f32> {
+    let uv = undistort_place(position, false);
+    if (uv.x <= -99998.0) { return uv; }
+    return undistort_edges(uv);
+}
+// The place in the input frame that an output position shows. `between`: with the matrix of the very place between two
+// rows, instead of the nearest row's
+fn undistort_place(position: vec2<f32>, between: bool) -> vec2<f32> {
     var out_pos = position;
     if (bool(flags & 64)) { // Uses output rect
         out_pos = vec2<f32>(
@@ -619,6 +640,7 @@ fn undistort_coord(position: vec2<f32>) -> vec2<f32> {
         n = ((dp - out_c) / params.fov) / out_f;
     }
     var ray = ray_unproject(n_raw, params.output_projection);
+    var dir = vec3<f32>(n_raw, 1.0) * inverseSqrt(1.0 + dot(n_raw, n_raw)); // the direction of a rectilinear one
     if (a < 1.0) {
         // With a digital warp the two legs read different planes, so the target is mixed the same way they
         // are; without one `n` is `n_raw` and this is just the pixel itself
@@ -695,20 +717,20 @@ fn undistort_coord(position: vec2<f32>) -> vec2<f32> {
                 // The source lens's own ray is off its radius by the tangential terms; that offset belongs to the
                 // source leg, so it fades out with it. It is measured against `n`, the point that leg reads: a
                 // digital warp moves `n` off `u`, and that is no offset of the lens's
-                var dir = u;
+                var leg = u;
                 if (has_src) {
                     let sl = length(src); let nl = length(n);
                     if (sl > 1e-12 && nl > 1e-12) {
                         let dd = u + (1.0 - a) * (src / sl - n / nl);
                         let dl = length(dd);
-                        if (dl > 1e-12) { dir = dd / dl; }
+                        if (dl > 1e-12) { leg = dd / dl; }
                     }
                 }
                 // That is still the solve along `u`, with the lens's leg turned by a first-order account of its own,
                 // and a lens with large terms that aren't radial lands tens of pixels from `nb` that way: Newton on the
                 // whole 2D map from there, the map the point path evaluates. A lens without such terms has
                 // its answer in the solve along `u` already, and its kernel is built without this
-                ray = dir * theta;
+                ray = leg * theta;
                 // {non_radial}
                 ray = polish_blend(ray, nb, a, cap, flags);
                 // {/non_radial}
@@ -717,42 +739,37 @@ fn undistort_coord(position: vec2<f32>) -> vec2<f32> {
     }
     ///////////////////////////////////////////////////////////////////
 
+    if (a < 1.0 || params.output_projection != 0) { dir = ray_to_dir(ray); }
     ///////////////////////////////////////////////////////////////////
     // Calculate source `y` for rolling shutter
-    var sy = 0u;
-    if (bool(flags & 16)) { // Horizontal RS
-        sy = u32(min(params.width, max(0, i32(floor(0.5 + out_pos.x)))));
-    } else {
-        sy = u32(min(params.height, max(0, i32(floor(0.5 + out_pos.y)))));
-    }
+    var at = select(out_pos.y, out_pos.x, bool(flags & 16)); // Horizontal RS
     if (params.matrix_count > 1) {
-        let idx: u32 = u32((params.matrix_count / 2) * 16); // Use middle matrix
-        let uv = rotate_and_distort(ray, idx, params.f, params.c, params.k1, params.k2, params.k3);
-        if (uv.x > -99998.0) {
-            if (bool(flags & 16)) { // Horizontal RS
-                sy = u32(min(params.width, max(0, i32(floor(0.5 + uv.x)))));
-            } else {
-                sy = u32(min(params.height, max(0, i32(floor(0.5 + uv.y)))));
-            }
-        }
+        let uv = rotate_and_distort(dir, row_at(u32(params.matrix_count / 2))); // Use middle matrix
+        if (uv.x > -99998.0) { at = select(uv.y, uv.x, bool(flags & 16)); }
     }
     ///////////////////////////////////////////////////////////////////
 
-    let idx: u32 = min(sy, u32(params.matrix_count - 1)) * 16u;
-    var uv = rotate_and_distort(ray, idx, params.f, params.c, params.k1, params.k2, params.k3);
+    var uv: vec2<f32>;
+    if (between) {
+        uv = rotate_and_distort(dir, row_between(at));
+    } else {
+        let sy = u32(min(select(params.height, params.width, bool(flags & 16)), max(0, i32(floor(0.5 + at)))));
+        uv = rotate_and_distort(dir, row_at(min(sy, u32(params.matrix_count - 1))));
+    }
     // No picture for this ray (past the field limit, outside Snell's window): it stays the background, as on the CPU.
     // The input rotation would turn the marker into a real position, and the edge modes would then clamp it into the frame
     if (uv.x <= -99998.0) { return uv; }
 
-    var frame_size = vec2<f32>(f32(params.width), f32(params.height));
     if (params.input_rotation != 0.0) {
-        let rotation = params.input_rotation * (3.14159265359 / 180.0);
-        let size = frame_size;
-        frame_size = abs(round(rotate_point(size, rotation, vec2<f32>(0.0, 0.0), vec2<f32>(0.0, 0.0))));
-        uv = rotate_point(uv, rotation, size / 2.0, frame_size / 2.0);
+        uv = rotate_point(uv, params.input_rotation * (3.14159265359 / 180.0), vec2<f32>(f32(params.width), f32(params.height)) / 2.0, turned_size() / 2.0);
     }
-
-    // `uv` is in the input frame now, turned by the input rotation, so its edges are those of `frame_size`
+    return uv;
+}
+// What the edges of the input frame and its rect do to a place in it
+fn undistort_edges(place: vec2<f32>) -> vec2<f32> {
+    var uv = place;
+    let frame_size = turned_size();
+    // `uv` is in the input frame, turned by the input rotation, so its edges are those of `frame_size`
     let width_f = frame_size.x;
     let height_f = frame_size.y;
     if (params.background_mode == 1) { // edge repeat
@@ -818,12 +835,7 @@ fn undistort(position: vec2<f32>) -> vec4<SCALAR> {
 
     if (uv.x > -99998.0) {
         if (params.background_mode == 3) { // margin with feather
-            var frame_size = vec2<f32>(f32(params.width), f32(params.height));
-            if (params.input_rotation != 0.0) {
-                let rotation = params.input_rotation * (3.14159265359 / 180.0);
-                let size = frame_size;
-                frame_size = abs(round(rotate_point(size, rotation, vec2<f32>(0.0, 0.0), vec2<f32>(0.0, 0.0))));
-            }
+            let frame_size = turned_size();
             // `uv` is in the input frame, turned by the input rotation, so the margin follows `frame_size`.
             // Pixel centres are on whole coordinates, so the picture spans 0 ..= size - 1
             let widthf  = (frame_size.x - 1.0);
@@ -894,3 +906,66 @@ fn undistort_compute(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (pix_element_count >= 4) { output_buffer[buffer_pos + 3u] = final_px.w; }
 }
 // {/buffer_input}
+
+// {direct}
+// afterwedd: a frame straight from the host's buffer to the host's buffer. Where a pixel comes from is worked out every
+// four pixels (`undistort_nodes`) and is linear in between: the lens, the mesh and the rolling shutter bend it by less than
+// a thousandth of a pixel in there. The pixels then only take their texels (`undistort_direct`), and the ones of a cell in
+// which the picture ends are worked out one by one, where there may be any (`undistort_rest`). Only for Lanczos4, without
+// a drawing and without a digital lens (`Direct::supports`)
+@id(104) override out_width:  i32 = 0;
+@id(105) override out_height: i32 = 0;
+@group(0) @binding(6) var<storage, read_write> output_pixels: array<OUT_PIXEL>;
+@group(0) @binding(7) var<storage, read_write> nodes: array<vec2<f32>>;
+
+const STEP: i32 = 4;
+fn nodes_in_row() -> i32 { return (out_width + STEP - 1) / STEP + 1; }
+fn pack_half(p: vec4<f32>) -> vec2<u32> { return vec2<u32>(pack2x16float(p.xy), pack2x16float(p.zw)); }
+fn write_output(p: vec2<i32>, pixel: vec4<f32>) { output_pixels[p.y * (params.output_stride / OUT_PIXEL_BYTES) + p.x] = OUT_PIXEL_VALUE(pixel); }
+
+@compute @workgroup_size(8, 4)
+fn undistort_nodes(@builtin(global_invocation_id) id: vec3<u32>) {
+    let p = vec2<i32>(id.xy);
+    if (p.x >= nodes_in_row() || p.y > (out_height + STEP - 1) / STEP) { return; }
+    nodes[p.y * nodes_in_row() + p.x] = undistort_place(vec2<f32>(p * STEP), true);
+}
+
+// The nodes around a pixel: no picture at one of them in `x`, and the place between them otherwise
+fn place_between(p: vec2<i32>) -> vec2<f32> {
+    let cell = p / STEP;
+    let t = vec2<f32>(p - cell * STEP) / f32(STEP);
+    let n = cell.y * nodes_in_row() + cell.x;
+    let a = nodes[n];                  let b = nodes[n + 1];
+    let c = nodes[n + nodes_in_row()]; let d = nodes[n + nodes_in_row() + 1];
+    if (min(min(a.x, b.x), min(c.x, d.x)) <= -99998.0) { return vec2<f32>(-99999.0, -99999.0); }
+    return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
+}
+
+@compute @workgroup_size(8, 8)
+fn undistort_direct(@builtin(global_invocation_id) id: vec3<u32>) {
+    let p = vec2<i32>(id.xy);
+    if (p.x >= out_width || p.y >= out_height) { return; }
+    var out_pos = vec2<f32>(p);
+    if (bool(flags & 64)) { // Uses output rect
+        out_pos = vec2<f32>(
+            map_coord(out_pos.x, f32(params.output_rect.x), f32(params.output_rect.x + params.output_rect.z), 0.0, f32(params.output_width) ),
+            map_coord(out_pos.y, f32(params.output_rect.y), f32(params.output_rect.y + params.output_rect.w), 0.0, f32(params.output_height))
+        );
+    }
+    var pixel = params.background * params.max_pixel_value;
+    if (!bool(params.flags & 4) && out_pos.x >= 0.0 && out_pos.y >= 0.0 && out_pos.x <= f32(params.output_width) && out_pos.y <= f32(params.output_height)) {
+        let place = place_between(p);
+        if (place.x > -99998.0) { pixel = sample_input_at(undistort_edges(place), vec4<f32>(1.0, 0.0, 0.0, 1.0)); }
+        pixel = draw_safe_area(pixel, out_pos.x, out_pos.y);
+    }
+    write_output(p, pixel);
+}
+
+@compute @workgroup_size(8, 8)
+fn undistort_rest(@builtin(global_invocation_id) id: vec3<u32>) {
+    let p = vec2<i32>(id.xy);
+    if (p.x >= out_width || p.y >= out_height) { return; }
+    if (params.background_mode != 3 && place_between(p).x > -99998.0) { return; }
+    write_output(p, undistort(vec2<f32>(p)));
+}
+// {/direct}

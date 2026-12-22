@@ -235,8 +235,7 @@ impl VQF {
         self.state.acc_quat = VQF::quat_multiply(&acc_corr_quat, &self.state.acc_quat);
         VQF::normalize(&mut self.state.acc_quat, 4);
 
-        // calculate correction angular rate to facilitate debugging
-        self.state.last_acc_corr_angular_rate = (acc_earth[2]).acos()/self.coeffs.acc_ts;
+        // afterwedd: `last_acc_corr_angular_rate`, there to facilitate debugging, isn't calculated: an `acos` for each sample
 
         // bias estimation
 
@@ -1133,6 +1132,102 @@ fn filter_delta(mag_dist: &[bool], n: usize, ts: f64, params: &VQFParams, backwa
     }
 }
 
+/// afterwedd: the 6D output of [`offline_vqf`] (without a magnetometer), the same to the last bit, with its passes on
+/// several threads. The real-time filter goes over the samples in both directions, each on its own thread, and each
+/// sample's bias is put together from the two by the one that gets to it second: they meet in the middle, so there's one
+/// covariance to keep for each sample, as in `offline_vqf`, and not two
+pub fn offline_vqf_6d(gyr: &[[f64; 3]], acc: &[[f64; 3]], ts: f64, params: VQFParams) -> Vec<[f64; 4]> {
+    use rayon::prelude::*;
+    let n = gyr.len().min(acc.len());
+    if n == 0 { return Vec::new(); }
+
+    // A direction's estimate at a sample: P^-1, and P^-1 * b
+    fn estimate(vqf: &VQF) -> ([f64; 9], [f64; 3]) {
+        let p_inv = VQF::matrix3_inv(&vqf.get_state().bias_p);
+        let b = matrix3_multiply_vec(&p_inv, &vqf.get_state().bias);
+        (p_inv, b)
+    }
+    // The bias from both directions' estimates: (P_1^-1 + P_2^-1)^-1 * (P_1^-1 * b_1 - P_2^-1 * b_2)
+    fn combine(forward: &([f64; 9], [f64; 3]), backward: &([f64; 9], [f64; 3])) -> [f64; 3] {
+        let mut p_inv = forward.0;
+        for j in 0..9 { p_inv[j] += backward.0[j]; }
+        let b = [forward.1[0] - backward.1[0], forward.1[1] - backward.1[1], forward.1[2] - backward.1[2]];
+        matrix3_multiply_vec(&VQF::matrix3_inv(&p_inv), &b)
+    }
+    let mut bias = vec![[0f64; 3]; n];
+    {
+        // The first half's estimates are the forward direction's, the second half's the backward one's
+        let mut estimates = vec![([0f64; 9], [0f64; 3]); n];
+        let half = n / 2;
+        let mut forward = VQF::vqf(Some(params.clone()), ts, 0.0, 0.0);
+        let mut backward = VQF::vqf(Some(params.clone()), ts, 0.0, 0.0);
+        let back = |vqf: &mut VQF, i: usize| vqf.update(&[-gyr[i][0], -gyr[i][1], -gyr[i][2]], &acc[i], None);
+        {
+            let (first, second) = estimates.split_at_mut(half);
+            rayon::join(
+                || for (i, e) in first.iter_mut().enumerate() { forward.update(&gyr[i], &acc[i], None); *e = estimate(&forward); },
+                || for (i, e) in second.iter_mut().enumerate().rev() { back(&mut backward, half + i); *e = estimate(&backward); },
+            );
+        }
+        let (first, second) = estimates.split_at(half);
+        let (bias1, bias2) = bias.split_at_mut(half);
+        rayon::join(
+            || for (i, (e, b)) in second.iter().zip(bias2).enumerate() { forward.update(&gyr[half + i], &acc[half + i], None); *b = combine(&estimate(&forward), e); },
+            || for (i, (e, b)) in first.iter().zip(bias1).enumerate().rev() { back(&mut backward, i); *b = combine(e, &estimate(&backward)); },
+        );
+    }
+
+    // perform gyroscope integration
+    let mut quat = vec![[0f64; 4]; n];
+    let mut q = [1.0, 0.0, 0.0, 0.0];
+    for i in 0..n {
+        let gyr_no_bias = [gyr[i][0] - bias[i][0], gyr[i][1] - bias[i][1], gyr[i][2] - bias[i][2]];
+        let gyrnorm = VQF::norm(&gyr_no_bias, 3);
+        let angle = gyrnorm * ts;
+        if gyrnorm > EPS {
+            let c = (angle/2.0).cos();
+            let s = (angle/2.0).sin()/gyrnorm;
+            q = VQF::quat_multiply(&q, &[c, s*gyr_no_bias[0], s*gyr_no_bias[1], s*gyr_no_bias[2]]);
+            VQF::normalize(&mut q, 4);
+        }
+        quat[i] = q;
+    }
+    drop(bias);
+
+    // transform acc to inertial frame, and filter it there
+    let mut acc_i: Vec<[f64; 3]> = quat.par_iter().with_min_len(4096).zip(&acc[..n]).map(|(q, a)| VQF::quat_rotate(q, a)).collect();
+    let (mut b, mut a, mut state) = ([0f64; 3], [0f64; 2], [NAN; 6]);
+    VQF::filter_coeffs(params.tau_acc, ts, &mut b, &mut a);
+    for x in acc_i.iter_mut() {
+        let v = *x;
+        VQF::filter_vec(&v, 3, params.tau_acc, ts, b, a, &mut state, x);
+    }
+    for j in 0..3 { VQF::filter_initial_state(acc_i[n - 1][j], b, a, &mut state[2*j..2*j+2]); } // calculate initial state based on last sample
+    for x in acc_i.iter_mut().rev() {
+        let v = *x;
+        VQF::filter_vec(&v, 3, params.tau_acc, ts, b, a, &mut state, x);
+    }
+
+    // inclination correction
+    let mut acc_quat = [1.0, 0.0, 0.0, 0.0];
+    for (acc_i, quat) in acc_i.iter().zip(quat.iter_mut()) {
+        // transform acc from inertial frame to 6D earth frame and normalize
+        let mut acc_earth = VQF::quat_rotate(&acc_quat, acc_i);
+        VQF::normalize(&mut acc_earth, 3);
+        let q_w = ((acc_earth[2]+1.0)/2.0).sqrt();
+        let acc_corr_quat = if q_w > 1e-6 {
+            [q_w, 0.5*acc_earth[1]/q_w, -0.5*acc_earth[0]/q_w, 0.0]
+        } else {
+            // to avoid numeric issues when acc is close to [0 0 -1], i.e. the correction step is close (<= 0.00011°) to 180°:
+            [0.0, 1.0, 0.0, 0.0]
+        };
+        acc_quat = VQF::quat_multiply(&acc_corr_quat, &acc_quat);
+        VQF::normalize(&mut acc_quat, 4);
+        *quat = VQF::quat_multiply(&acc_quat, quat);
+    }
+    quat
+}
+
 pub fn offline_vqf(gyr: &[f64], acc: &[f64], mag: Option<&[f64]>, n: usize, ts: f64, params: VQFParams, quat6d: &mut Vec<f64>,
     mut out9d: Option<&mut Vec<f64>>, mut out_delta: Option<&mut Vec<f64>>, bias: &mut Vec<f64>, mut out_bias_sigma: Option<&mut Vec<f64>>,
     mut out_rest: Option<&mut Vec<bool>>, mut out_mag_dist: Option<&mut Vec<bool>>) {
@@ -1250,5 +1345,30 @@ pub fn offline_vqf(gyr: &[f64], acc: &[f64], mag: Option<&[f64]>, n: usize, ts: 
             quat9d.splice(4*i..4*i+4, VQF::quat_apply_delta(&quat6d[4*i..4*i+4], delta[i]).into_iter());
         }
 
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_6d_output_on_several_threads_is_the_same() {
+        // A camera walked with, at rest for a while, with a gyro bias, and an accelerometer that misses some samples
+        for n in [1usize, 2, 3, 999, 20_000] {
+            let (mut gyr, mut acc) = (Vec::new(), Vec::new());
+            for i in 0..n {
+                let t = i as f64 / 1000.0;
+                let moving = if (5.0..9.0).contains(&t) { 0.0 } else { 1.0 };
+                gyr.push([moving * (t * 5.3).sin() * 0.4 + 0.01, moving * (t * 2.1).cos() * 0.6 - 0.02, moving * (t * 0.7).sin() * 0.2 + 0.03]);
+                acc.push(if i % 97 == 5 { [0.0; 3] } else { [0.3 + moving * (t * 11.0).sin(), -0.2 + moving * (t * 7.0).cos() * 0.7, 9.7 + moving * (t * 13.0).sin() * 2.0] });
+            }
+            let params = VQFParams { tau_acc: 40.0, tau_mag: 40.0, ..Default::default() };
+            let mut expected = Vec::new();
+            offline_vqf(gyr.as_flattened(), acc.as_flattened(), None, n, 0.001, params.clone(), &mut expected, None, None, &mut Vec::new(), None, None, None);
+            let out = offline_vqf_6d(&gyr, &acc, 0.001, params);
+            assert_eq!(out.len(), n);
+            for (a, b) in out.as_flattened().iter().zip(&expected) { assert_eq!(a.to_bits(), b.to_bits(), "{a} {b}"); }
+        }
     }
 }

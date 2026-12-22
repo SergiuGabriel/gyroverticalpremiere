@@ -4,12 +4,7 @@
 // Sony native lens model: the camera's lens curve (ray angle at equally spaced image radii) evaluated as a natural
 // cubic spline radius -> angle. Layout of params.k1..k6: see sony.rs.
 
-fn sony_k(i: i32) -> f32 {
-    let v = i / 4;
-    var q = params.k6;
-    if (v == 0) { q = params.k1; } else if (v == 1) { q = params.k2; } else if (v == 2) { q = params.k3; } else if (v == 3) { q = params.k4; } else if (v == 4) { q = params.k5; }
-    return q[i - v * 4];
-}
+fn sony_k(i: i32) -> f32 { return params.k[i >> 2u][i & 3]; }
 fn sony_segments() -> i32 {
     let n = params.k1.x;
     if (n >= 1.0 && n <= 10.0 && params.k1.y > 0.0 && params.k1.z == 0.0) { return i32(n); }
@@ -41,11 +36,14 @@ fn sony_radius_at(n: i32, theta: f32) -> f32 {
     if (theta <= 0.0) { return 0.0; }
     let r_lin = sony_k(13);
     if (r_lin > 0.0 && theta < SONY_THETA0) { return theta * r_lin / SONY_THETA0; }
-    var i: i32 = 0;
-    loop {
-        if (!(i + 1 < n && theta >= sony_k(3 + i))) { break; }
-        i = i + 1;
-    }
+    // afterwedd: the segment is how many of the inner knots, `y_1 .. y_{n-1}` at `k[3]` and on, are at or below the angle
+    // up to the first that isn't. Counted without a loop
+    let a = select(vec4<f32>(0.0), vec4<f32>(1.0), (vec4<f32>(theta) >= params.k[1]) & (vec4<i32>(2, 3, 4, 5) < vec4<i32>(n)));
+    let b = select(vec4<f32>(0.0), vec4<f32>(1.0), (vec4<f32>(theta) >= params.k[2]) & (vec4<i32>(6, 7, 8, 9) < vec4<i32>(n)));
+    let c1 = select(0.0, 1.0, theta >= params.k[0].w && n > 1);
+    let c2 = c1 * a.x; let c3 = c2 * a.y; let c4 = c3 * a.z; let c5 = c4 * a.w;
+    let c6 = c5 * b.x; let c7 = c6 * b.y; let c8 = c7 * b.z; let c9 = c8 * b.w;
+    let i = i32(c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9);
     let s = sony_segment(i);
     let y1 = sony_k(3 + i);
     if (theta >= y1) { // past the last knot: linear continuation

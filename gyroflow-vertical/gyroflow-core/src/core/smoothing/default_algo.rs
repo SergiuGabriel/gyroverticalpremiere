@@ -226,6 +226,37 @@ impl SmoothingAlgorithm for DefaultAlgo {
         let quats = Smoothing::get_trimmed_quats(quats, self.trim_range_only, &compute_params.trim_ranges_motion_us());
         let quats = quats.as_ref();
 
+        // afterwedd: one smoothness for all of the axes, the usual, is smoothed with the same steps as below, in lists
+        if !self.per_axis {
+            // `get_keyframed_param`'s values, by the orientation
+            let speed_matters = compute_params.video_speed_affects_smoothing && (compute_params.video_speed != 1.0 || keyframes.is_keyframed(&KeyframeType::VideoSpeed));
+            let speed = compute_params.video_speed_affects_smoothing.then(|| keyframes.track(&KeyframeType::VideoSpeed, compute_params.video_speed, quats.times()));
+            let param = |typ: &KeyframeType, def: f64, cb: &(dyn Fn(f64) -> f64 + Sync)| -> Track {
+                if !(keyframes.is_keyframed(typ) || speed_matters) { return Track::Steady(cb(def)); }
+                let value = |mut val: f64, speed: Option<f64>| {
+                    if let Some(speed) = speed {
+                        let vid_speed = speed.abs();
+                        if typ == &KeyframeType::SmoothingParamTimeConstant || typ == &KeyframeType::SmoothingParamTimeConstant2 {
+                            val *= 1.0 + ((vid_speed - 1.0) / 2.0);
+                        } else {
+                            val *= vid_speed;
+                        }
+                    }
+                    cb(val)
+                };
+                use rayon::prelude::*;
+                match (keyframes.track(typ, def, quats.times()), &speed) {
+                    (Track::Steady(val), None) => Track::Steady(value(val, None)),
+                    (Track::Steady(val), Some(Track::Steady(speed))) => Track::Steady(value(val, Some(*speed))),
+                    (val, speed) => Track::Each((0..quats.len()).into_par_iter().with_min_len(1024).map(|i| value(val.at(i), speed.as_ref().map(|x| x.at(i)))).collect()),
+                }
+            };
+            let alpha_smoothness = param(&KeyframeType::SmoothingParamTimeConstant, self.max_smoothness, &get_alpha);
+            let alpha_0_1s = param(&KeyframeType::SmoothingParamTimeConstant2, self.alpha_0_1s, &get_alpha);
+            let smoothness = param(&KeyframeType::SmoothingParamSmoothness, self.smoothness, &noop);
+            return self.smooth_lists(quats, rad_to_deg_per_sec, &alpha_smoothness, &alpha_0_1s, get_alpha(self.alpha_0_1s), &smoothness, compute_params);
+        }
+
         let get_keyframed_param = |typ: &KeyframeType, def: f64, cb: &dyn Fn(f64) -> f64| -> BTreeMap<i64, f64> {
             let mut ret = BTreeMap::<i64, f64>::new();
             if keyframes.is_keyframed(typ) || (compute_params.video_speed_affects_smoothing && (compute_params.video_speed != 1.0 || keyframes.is_keyframed(&KeyframeType::VideoSpeed))) {
@@ -510,5 +541,123 @@ impl SmoothingAlgorithm for DefaultAlgo {
             }
             (ts, q)
         }).collect()
+    }
+}
+
+impl DefaultAlgo {
+    /// `smooth` with the same smoothness for all of the axes: what it computes, step by step, of orientations in a list, and
+    /// what's of one orientation alone on several threads. `alpha_smoothness`, `alpha_0_1s` and `smoothness` are the
+    /// settings at each orientation, and `alpha_velocity` the one the velocity and the distance are smoothed with
+    #[allow(clippy::too_many_arguments)]
+    fn smooth_lists(&self, quats: &TimeQuat, rad_to_deg_per_sec: f64, alpha_smoothness: &Track, alpha_0_1s: &Track, alpha_velocity: f64, smoothness: &Track, compute_params: &ComputeParams) -> TimeQuat {
+        use rayon::prelude::*;
+        const PIECE: usize = 4096;
+        let (times, raw) = (quats.times(), quats.as_slice());
+        let n = raw.len();
+
+        // Smooths `v` from one end to the other and back
+        let smooth_both_ways = |v: &mut [f64]| {
+            let mut prev = v[0];
+            for x in v[1..].iter_mut() { *x = prev * (1.0 - alpha_velocity) + *x * alpha_velocity; prev = *x; }
+            for x in v[..n - 1].iter_mut().rev() { *x = prev * (1.0 - alpha_velocity) + *x * alpha_velocity; prev = *x; }
+        };
+        let max_of = |v: &[f64]| v.par_iter().with_min_len(PIECE).copied().fold(|| 0.0f64, |m, x| if x > m { x } else { m }).reduce(|| 0.0, |m, x| if x > m { x } else { m });
+
+        // Calculate velocity, the first one is 0
+        let mut velocity: Vec<f64> = (0..n).into_par_iter().with_min_len(PIECE).map(|i| if i == 0 { 0.0 } else { (raw[i - 1].inverse() * raw[i]).angle() * rad_to_deg_per_sec }).collect();
+        smooth_both_ways(&mut velocity);
+
+        // Normalize velocity
+        let of_frame = compute_params.camera_diagonal_fovs.len() != 1 || !compute_params.smoothing_fov_limit_per_frame.is_empty();
+        let max_velocity = |i: usize| {
+            let frame = if of_frame { compute_params.frame_at_timestamp(times[i] as f64 / 1000.0) as usize } else { 0 };
+            let mut fov_ratio = if compute_params.camera_diagonal_fovs.len() == 1 {
+                compute_params.camera_diagonal_fovs[0] / FOV_REFERENCE
+            } else {
+                compute_params.camera_diagonal_fovs.get(frame).map(|x| *x / FOV_REFERENCE).unwrap_or(1.0)
+            };
+            if let Some(fov_limit_ratio) = compute_params.smoothing_fov_limit_per_frame.get(frame) { fov_ratio *= *fov_limit_ratio; }
+            let mut max_velocity = MAX_VELOCITY;
+            max_velocity *= smoothness.at(i) * fov_ratio;
+            // Doing this to get similar max zoom as without second pass
+            if self.second_pass { max_velocity *= 0.5; }
+            max_velocity
+        };
+        if of_frame || smoothness.steady().is_none() {
+            velocity.par_iter_mut().with_min_len(PIECE).enumerate().for_each(|(i, v)| *v /= max_velocity(i));
+        } else {
+            let max_velocity = max_velocity(0);
+            for v in velocity.iter_mut() { *v /= max_velocity; }
+        }
+
+        // Plain 3D smoothing with varying alpha, forward and back
+        let step = |q: &mut Quat64, x: &mut Quat64, val: f64| { *q = slerp_toward(q, x, val.min(1.0)); *x = *q; };
+        let mut smoothed = raw.to_vec();
+        let val = |i: usize| { let ratio = velocity[i]; alpha_smoothness.at(i) * (1.0 - ratio) + alpha_0_1s.at(i) * ratio };
+        let mut q = smoothed[0];
+        for (i, x) in smoothed.iter_mut().enumerate() { step(&mut q, x, val(i)); }
+        for (i, x) in smoothed.iter_mut().enumerate().rev() { step(&mut q, x, val(i)); }
+
+        if self.second_pass {
+            // Calculate distance, normalize it and discard under 0.5
+            let mut distance: Vec<f64> = raw.par_iter().with_min_len(PIECE).zip(&smoothed).map(|(x, s)| (x.inverse() * s).angle()).collect();
+            let max_distance = max_of(&distance);
+            for x in distance.iter_mut() { *x /= max_distance; if *x < 0.5 { *x = 0.0; } }
+            smooth_both_ways(&mut distance);
+            // Normalize distance and change range to 0.5 - 1.0
+            let max_distance = max_of(&distance);
+            for x in distance.iter_mut() { *x /= max_distance; *x = (*x + 1.0) / 2.0; }
+
+            // Plain 3D smoothing with varying alpha, forward and back
+            let val = |i: usize| { let (vel, dist) = (velocity[i], distance[i]); alpha_smoothness.at(i) * (1.0 - vel * dist) + alpha_0_1s.at(i) * vel * dist };
+            let mut q = smoothed[0];
+            for (i, x) in smoothed.iter_mut().enumerate() { step(&mut q, x, val(i)); }
+            for (i, x) in smoothed.iter_mut().enumerate().rev() { step(&mut q, x, val(i)); }
+        }
+        TimeQuat::from_sorted(times.to_vec(), smoothed).unwrap_or_else(|| quats.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Settings the same all through give what the same settings at every orientation do, and so do a host's that aren't
+    /// keyframed (`KeyframeManager::steady_value`)
+    #[test]
+    fn a_steady_smoothing_is_the_one_of_keyframes() {
+        let quats: TimeQuat = (0..20_000i64).map(|i| {
+            let t = i as f64 / 2000.0;
+            (i * 500 + (i * 7919) % 100, Quat64::from_euler_angles((t * 3.1).sin() * 0.05 + (t * 47.0).sin() * 0.002, (t * 0.7).cos() * 0.3, t * 0.11 + (t * 31.0).cos() * 0.001))
+        }).collect();
+        for (second_pass, limits, speed) in [(true, vec![], 1.0), (true, vec![0.5, 0.7, 1.0, 0.9], 1.0), (false, vec![], 1.0), (true, vec![], 1.7)] {
+            let alg = DefaultAlgo { second_pass, smoothness: 0.6, ..Default::default() };
+            let mut params = ComputeParams::default();
+            params.scaled_fps = 50.0;
+            params.camera_diagonal_fovs = vec![84.0];
+            params.smoothing_fov_limit_per_frame = limits;
+            params.video_speed_affects_smoothing = true;
+            params.video_speed = speed;
+            let steady = alg.smooth(&quats, 10_000.0, &params);
+            // Two keyframes of the same value: any time's is asked for
+            for (typ, v) in [(KeyframeType::VideoSpeed, speed), (KeyframeType::SmoothingParamSmoothness, 0.6)] {
+                params.keyframes.set(&typ, 0, v);
+                params.keyframes.set(&typ, 5_000_000, v);
+                assert!(params.keyframes.steady_value(&typ).is_none());
+            }
+            let keyframed = alg.smooth(&quats, 10_000.0, &params);
+            params.keyframes.clear();
+            params.keyframes.set_custom_provider(move |_, typ, _| match typ { KeyframeType::VideoSpeed => Some(speed), KeyframeType::SmoothingParamSmoothness => Some(0.6), _ => None });
+            assert!(params.keyframes.steady_value(&KeyframeType::VideoSpeed).is_none());
+            let asked = alg.smooth(&quats, 10_000.0, &params);
+            params.keyframes.set_custom_steady(move |_, typ| Some(match typ { KeyframeType::VideoSpeed => Some(speed), KeyframeType::SmoothingParamSmoothness => Some(0.6), _ => None }));
+            assert_eq!(params.keyframes.steady_value(&KeyframeType::VideoSpeed), Some(Some(speed)));
+            let hosts = alg.smooth(&quats, 10_000.0, &params);
+            assert!(steady != quats && steady.len() == quats.len());
+            for other in [keyframed, asked, hosts] {
+                assert!(steady.times() == other.times());
+                for (a, b) in steady.values().zip(other.values()) { assert!(a.angle_to(b) < 1e-12); }
+            }
+        }
     }
 }

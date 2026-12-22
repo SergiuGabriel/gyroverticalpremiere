@@ -95,7 +95,82 @@ impl<T: Mul<f64, Output = T> + Sub<T, Output = T> + Add<T, Output = T> + Copy> C
 pub const MAX_GRID_SIZE: usize = 9;
 pub const MESH_BLOCK_SIZE: usize = 9 + MAX_GRID_SIZE * MAX_GRID_SIZE * 2 + (MAX_GRID_SIZE*MAX_GRID_SIZE*4*2);
 /// Inverse mesh block + focal plane data + forward mesh block (used to refine the inverse lookup)
-pub const MAX_BUFFER_SIZE: usize = MESH_BLOCK_SIZE * 2 + /*focal plane data*/20;
+pub const MAX_BUFFER_SIZE: usize = MESH_BLOCK_WITH_PATCHES * 2 + /*focal plane data*/20;
+
+// afterwedd: the mesh as patches. `BivariateSpline::interpolate` takes a spline along each of the nine rows, and then makes
+// one through the nine values it got, solving for its coefficients again for every point - every pixel, four times, in the
+// kernel. A spline is linear in its knots' values, so between four nodes all of that is one bicubic polynomial, whose
+// coefficients are the mesh's alone: they're made once, and a point takes the 32 of its patch
+/// Where a block's patches are, past its row coefficients: at a multiple of four, as what follows them is
+pub const MESH_PATCHES: usize = MESH_BLOCK_SIZE + 1;
+/// The cells of the grid along a side
+pub const MESH_CELLS: usize = MAX_GRID_SIZE - 1;
+pub const MESH_BLOCK_WITH_PATCHES: usize = MESH_PATCHES + MESH_CELLS * MESH_CELLS * 32;
+
+/// The mesh block `block` with its patches, `[0]` with it: the ones of a grid of 9 x 9 nodes, which every camera's is, and
+/// any other block as it is. A patch is `C[axis][p][q]`, 2 x 4 x 4, of `x^p y^q` from the cell's first node, the cells row
+/// by row
+pub fn with_patches(block: &[f64]) -> Vec<f64> {
+    const N: usize = MAX_GRID_SIZE;
+    const K: usize = 2 * MESH_CELLS * 4; // the splines along the columns: of each axis, cell of a row, and power of x
+    let mut out = Vec::with_capacity(MESH_BLOCK_WITH_PATCHES);
+    out.extend_from_slice(block);
+    if block.len() != MESH_BLOCK_SIZE || block[1] != N as f64 || block[2] != N as f64 || !(block[4] > 0.0) { return out; }
+
+    let h = block[4] / (N - 1) as f64;
+    // Their values at the rows, and `BivariateSpline::cubic_spline_coefficients` of all of them at once
+    let mut a = [[0f64; K]; N];
+    for (j, a) in a.iter_mut().enumerate() {
+        for axis in 0..2 { for i in 0..MESH_CELLS { for p in 0..4 {
+            a[(axis * MESH_CELLS + i) * 4 + p] = block[9 + N * N * 2 + (axis * N + j) * N * 4 + p * N + i];
+        } } }
+    }
+    let (mut mu, mut z, mut b, mut c, mut d) = ([0f64; N], [[0f64; K]; N], [[0f64; K]; N], [[0f64; K]; N], [[0f64; K]; N]);
+    for i in 1..N - 1 {
+        mu[i] = 1.0 / (4.0 - mu[i - 1]);
+        for k in 0..K { z[i][k] = (3.0 / h * (a[i + 1][k] - 2.0 * a[i][k] + a[i - 1][k]) / h - z[i - 1][k]) * mu[i]; }
+    }
+    for j in (0..N - 1).rev() {
+        for k in 0..K {
+            c[j][k] = z[j][k] - mu[j] * c[j + 1][k];
+            b[j][k] = (a[j + 1][k] - a[j][k]) / h - h / 3.0 * (c[j + 1][k] + 2.0 * c[j][k]);
+            d[j][k] = (c[j + 1][k] - c[j][k]) / (3.0 * h);
+        }
+    }
+
+    out.resize(MESH_PATCHES, 0.0);
+    for j in 0..MESH_CELLS { for i in 0..MESH_CELLS { for axis in 0..2 { for p in 0..4 {
+        let k = (axis * MESH_CELLS + i) * 4 + p;
+        out.extend([a[j][k], b[j][k], c[j][k], d[j][k]]);
+    } } } }
+    out[0] = out.len() as f64;
+    out
+}
+/// Whether a block has its patches (`with_patches`)
+pub fn has_patches(block: &[f64]) -> bool { block.len() >= MESH_BLOCK_WITH_PATCHES && block[0] == MESH_BLOCK_WITH_PATCHES as f64 }
+
+/// What a block with patches gives at `(x, y)`, as `BivariateSpline::interpolate` of both axes, with its derivatives by `x`
+/// and by `y`. Past the first and the last row it goes on straight, and past a row's ends as the row's last polynomials do
+pub fn interpolate_patches(block: &[f64], size: (f64, f64), x: f64, y: f64) -> [(f64, f64); 3] {
+    const N: f64 = MESH_CELLS as f64;
+    let i = ((N * x / size.0) as usize).min(MESH_CELLS - 1);
+    let dx = x - size.0 * i as f64 / N;
+    let inside = y.max(0.0).min(size.1);
+    let j = ((N * inside / size.1) as usize).min(MESH_CELLS - 1);
+    let dy = inside - size.1 * j as f64 / N;
+    let past = y - inside;
+    let patch: &[f64; 32] = block[MESH_PATCHES + (j * MESH_CELLS + i) * 32..][..32].try_into().unwrap();
+    let axis = |c: &[f64]| -> [f64; 3] {
+        // By y, and its derivative by x
+        let r: [f64; 4] = std::array::from_fn(|q| c[q] + dx * (c[4 + q] + dx * (c[8 + q] + dx * c[12 + q])));
+        let rx: [f64; 4] = std::array::from_fn(|q| c[4 + q] + dx * (2.0 * c[8 + q] + dx * 3.0 * c[12 + q]));
+        let at = |r: &[f64; 4]| r[0] + dy * (r[1] + dy * (r[2] + dy * r[3]));
+        let slope = |r: &[f64; 4]| r[1] + dy * (2.0 * r[2] + dy * 3.0 * r[3]);
+        [at(&r) + slope(&r) * past, at(&rx) + slope(&rx) * past, slope(&r)]
+    };
+    let (vx, vy) = (axis(&patch[..16]), axis(&patch[16..]));
+    [(vx[0], vy[0]), (vx[1], vy[1]), (vx[2], vy[2])]
+}
 pub struct BivariateSpline {
     grid_size: (usize, usize)
 }
@@ -246,5 +321,56 @@ impl NaturalSpline {
     /// Half the second derivative at every knot (`c_i`), zero at both ends
     pub fn c(&self) -> &[f64] {
         &self.c
+    }
+}
+
+#[cfg(test)]
+mod patch_tests {
+    use super::*;
+
+    /// A camera's mesh: the nodes of a barrel distortion, some of it off centre
+    fn block(k: f64) -> Vec<f64> {
+        const N: usize = MAX_GRID_SIZE;
+        let size = (4240.0, 2392.0);
+        let mut m = vec![MESH_BLOCK_SIZE as f64, N as f64, N as f64, size.0, size.1, 0.0, 0.0, 0.0, 0.0];
+        for j in 0..N { for i in 0..N {
+            let (x, y) = (size.0 * i as f64 / 8.0, size.1 * j as f64 / 8.0);
+            let (u, v) = ((x - 2100.0) / 2400.0, (y - 1250.0) / 2400.0);
+            let r2 = u * u + v * v;
+            m.extend([x + u * k * r2 * (1.0 + 0.3 * r2) + 3.0 * (y * 0.004).sin(), y + v * k * r2 + 2.0 * (x * 0.003).cos()]);
+        } }
+        for axis in 0..2 { for j in 0..N {
+            let (mut a, mut b, mut c, mut d, mut alpha, mut mu, mut z) = ([0.0; N], [0.0; N], [0.0; N], [0.0; N], [0.0; N - 1], [0.0; N], [0.0; N]);
+            BivariateSpline::cubic_spline_coefficients(&m[9 + axis..9 + N * N * 2], 2, j * N, size.0, N, &mut a, &mut b, &mut c, &mut d, &mut alpha, &mut mu, &mut z);
+            for v in [a, b, c, d] { m.extend(v); }
+        } }
+        assert_eq!(m.len(), MESH_BLOCK_SIZE);
+        m
+    }
+
+    #[test]
+    fn the_patches_are_the_spline_of_splines() {
+        let size = (4240.0, 2392.0);
+        for k in [-180.0, 35.0] {
+            let block = block(k);
+            let patched = with_patches(&block);
+            assert!(has_patches(&patched) && patched[1..MESH_BLOCK_SIZE] == block[1..] && patched.len() % 4 == 0);
+            let spline = BivariateSpline::new(9, 9);
+            // Over the sensor and past its edges
+            for j in 0..=60 { for i in 0..=60 {
+                let (x, y) = (size.0 * (i as f64 / 50.0 - 0.1), size.1 * (j as f64 / 50.0 - 0.1));
+                let expected = (spline.interpolate(size.0, size.1, &block, 0, x, y), spline.interpolate(size.0, size.1, &block, 1, x, y));
+                let [v, by_x, by_y] = interpolate_patches(&patched, size, x, y);
+                assert!((v.0 - expected.0).abs() < 1e-8 && (v.1 - expected.1).abs() < 1e-8, "{x} {y}: {v:?} {expected:?}");
+                // The derivatives, by differences
+                let e = 0.01;
+                let at = |x, y| interpolate_patches(&patched, size, x, y)[0];
+                for (d, (a, b)) in [(by_x, (at(x + e, y), at(x - e, y))), (by_y, (at(x, y + e), at(x, y - e)))] {
+                    assert!((d.0 - (a.0 - b.0) / (2.0 * e)).abs() < 1e-5 && (d.1 - (a.1 - b.1) / (2.0 * e)).abs() < 1e-5);
+                }
+            } }
+        }
+        // A block of another grid stays as it is
+        assert_eq!(with_patches(&[9.0; 9]), vec![9.0; 9]);
     }
 }

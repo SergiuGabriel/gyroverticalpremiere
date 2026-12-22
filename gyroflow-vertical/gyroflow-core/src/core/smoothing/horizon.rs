@@ -80,166 +80,112 @@ impl HorizonLock {
         hasher.finish()
     }
 
+    // afterwedd: each orientation on its own, on several threads, and the parameters that are the same all through the clip
+    // asked for once
     pub fn lock(&self, quats: &mut TimeQuat, org_quats: &TimeQuat, grav: &Option<crate::gyro_source::TimeVec>, use_grav: bool, _int_method: usize, compute_params: &ComputeParams) {
+        use rayon::prelude::*;
         let keyframes = &compute_params.keyframes;
-        if self.lock_enabled || keyframes.is_keyframed(&KeyframeType::LockHorizonAmount) {
-            let mut roll_rates: std::collections::BTreeMap<i64, f64> = std::collections::BTreeMap::new();
-            let tau_s: f64 = self.turn_smoothing_ms / 1000.0;
-            if self.automatic_lock {
-                let mut prev_roll: Option<f64> = None;
-                let mut prev_ts: Option<i64> = None;
-                let mut prev_smoothed: Option<f64> = None;
-                for (ts, org_quat) in org_quats.iter() {
-                    let current_euler = org_quat.euler_angles();
-                    let current_roll: f64 = current_euler.2;
-                    if let (Some(pr), Some(pt)) = (prev_roll, prev_ts) {
-                        let dt = (*ts as f64 - pt as f64) / 1_000_000.0;
-                        if dt > 0.0 && dt < 1.0 {
-                            let mut diff_deg: f64 = (current_roll - pr).to_degrees();
-                            while diff_deg > 180.0 { diff_deg -= 360.0; }
-                            while diff_deg < -180.0 { diff_deg += 360.0; }
-                            let rate = diff_deg / dt;
+        if quats.is_empty() || !(self.lock_enabled || keyframes.is_keyframed(&KeyframeType::LockHorizonAmount)) { return; }
 
-                            let alpha = if tau_s <= 0.0 { 1.0 } else { dt / (tau_s + dt) };
-                            let smoothed = if let Some(prev) = prev_smoothed {
-                                prev * (1.0 - alpha) + rate * alpha
-                            } else {
-                                rate
-                            };
-                            prev_smoothed = Some(smoothed);
-                            roll_rates.insert(*ts, smoothed);
-                        }
+        let horizonlockpercent = keyframes.track(&KeyframeType::LockHorizonAmount, self.horizonlockpercent, quats.times());
+        // Nothing of the lock: each orientation as it is. The plugins' amount is keyframed for the core, and 0 by default
+        if horizonlockpercent.steady() == Some(0.0) { return; }
+        let video_rotation = keyframes.track(&KeyframeType::VideoRotation, compute_params.video_rotation, quats.times());
+        let horizonroll = keyframes.track(&KeyframeType::LockHorizonRoll, self.horizonroll, quats.times());
+        let tilts = if self.automatic_lock { self.dynamic_tilts(quats.times(), org_quats) } else { Vec::new() };
+        let total_horizonroll_deg = |i: usize| horizonroll.at(i) + video_rotation.at(i) + tilts.get(i).copied().unwrap_or(0.0);
+
+        const PIECE: usize = 2048;
+        if let Some(gvec) = grav && !gvec.is_empty() && use_grav {
+            let z_axis = nalgebra::Vector3::<f64>::z_axis();
+            let y_axis = nalgebra::Vector3::<f64>::y_axis();
+            let same_times = quats.times() == org_quats.times();
+            let (times, orientations) = quats.split_mut();
+            orientations.par_iter_mut().with_min_len(PIECE).enumerate().for_each(|(i, smoothed_ori)| {
+                let ts = &times[i];
+                let gv = Self::interpolate_gravity_vector(gvec, *ts).unwrap_or(*y_axis);
+                let org = if same_times { &org_quats.as_slice()[i] } else { org_quats.get(ts).unwrap_or(smoothed_ori) };
+                let ori = org.to_rotation_matrix();
+
+                let correction = ori.inverse() * smoothed_ori.to_rotation_matrix();
+                let angle_corr = (-correction[(0, 1)]).simd_atan2(correction[(0, 0)]);
+
+                let locked_ori = smoothed_ori.to_rotation_matrix() * Rotation3::from_axis_angle(&z_axis, -angle_corr + gv[0].simd_atan2(gv[1]) + total_horizonroll_deg(i) * std::f64::consts::PI / 180.0);
+                *smoothed_ori = UnitQuaternion::from_rotation_matrix(&locked_ori).slerp(smoothed_ori, 1.0 - horizonlockpercent.at(i) / 100.0)
+            });
+            return;
+        }
+
+        let horizonpitch = keyframes.track(&KeyframeType::LockHorizonPitch, self.horizonpitch, quats.times());
+        let lock_pitch = keyframes.track(&KeyframeType::LockHorizonPitchEnabled, if self.lock_pitch { 1.0 } else { 0.0 }, quats.times());
+        quats.as_mut_slice().par_iter_mut().with_min_len(PIECE).enumerate().for_each(|(i, smoothed_ori)| {
+            *smoothed_ori = lock_horizon_angle(smoothed_ori, total_horizonroll_deg(i) * std::f64::consts::PI / 180.0, lock_pitch.at(i) != 0.0, horizonpitch.at(i) * std::f64::consts::PI / 180.0).slerp(smoothed_ori, 1.0 - horizonlockpercent.at(i) / 100.0);
+        });
+    }
+
+    /// The automatic lock's tilt (deg) at each of the times `times`: proportional to the roll rate of `org_quats` where it's
+    /// above the threshold, with a smooth ramping so threshold crossing isn't instantaneous
+    fn dynamic_tilts(&self, times: &[i64], org_quats: &TimeQuat) -> Vec<f64> {
+        let tau_s: f64 = self.turn_smoothing_ms / 1000.0;
+        let mut roll_rates = crate::gyro_source::TimeMap::<f64>::new();
+        {
+            let mut prev_roll: Option<f64> = None;
+            let mut prev_ts: Option<i64> = None;
+            let mut prev_smoothed: Option<f64> = None;
+            for (ts, org_quat) in org_quats.iter() {
+                let current_euler = org_quat.euler_angles();
+                let current_roll: f64 = current_euler.2;
+                if let (Some(pr), Some(pt)) = (prev_roll, prev_ts) {
+                    let dt = (*ts as f64 - pt as f64) / 1_000_000.0;
+                    if dt > 0.0 && dt < 1.0 {
+                        let mut diff_deg: f64 = (current_roll - pr).to_degrees();
+                        while diff_deg > 180.0 { diff_deg -= 360.0; }
+                        while diff_deg < -180.0 { diff_deg += 360.0; }
+                        let rate = diff_deg / dt;
+
+                        let alpha = if tau_s <= 0.0 { 1.0 } else { dt / (tau_s + dt) };
+                        let smoothed = if let Some(prev) = prev_smoothed {
+                            prev * (1.0 - alpha) + rate * alpha
+                        } else {
+                            rate
+                        };
+                        prev_smoothed = Some(smoothed);
+                        roll_rates.insert(*ts, smoothed);
                     }
-                    prev_roll = Some(current_roll);
-                    prev_ts = Some(*ts);
                 }
-            }
-
-            // Prepare tilt-smoothing state for gravity branch
-            let mut prev_tilt_smoothed_grav: Option<f64> = None;
-            let mut prev_tilt_ts_grav: Option<i64> = None;
-
-            if let Some(gvec) = grav {
-                if !gvec.is_empty() && use_grav {
-                    let z_axis = nalgebra::Vector3::<f64>::z_axis();
-                    let y_axis = nalgebra::Vector3::<f64>::y_axis();
-
-                    for (ts, smoothed_ori) in quats.iter_mut() {
-                        let gv = Self::interpolate_gravity_vector(&gvec, *ts).unwrap_or(*y_axis);
-                        let ori = org_quats.get(ts).unwrap_or(&smoothed_ori).to_rotation_matrix();
-
-                        let correction = ori.inverse() * smoothed_ori.to_rotation_matrix();
-                        let angle_corr = (-correction[(0, 1)]).simd_atan2(correction[(0, 0)]);
-
-                        let timestamp_ms = *ts as f64 / 1000.0;
-                        let video_rotation = keyframes.value_at_gyro_timestamp(&KeyframeType::VideoRotation, timestamp_ms).unwrap_or(compute_params.video_rotation);
-                        let horizonroll = keyframes.value_at_gyro_timestamp(&KeyframeType::LockHorizonRoll, timestamp_ms).unwrap_or(self.horizonroll) + video_rotation;
-                        let horizonlockpercent = keyframes.value_at_gyro_timestamp(&KeyframeType::LockHorizonAmount, timestamp_ms).unwrap_or(self.horizonlockpercent);
-
-                        // Smooth ramping for dynamic tilt so threshold crossing isn't instantaneous
-                        let mut dynamic_tilt_deg: f64 = 0.0;
-                        if self.automatic_lock {
-                            // Target tilt (deg): proportional to roll rate if above threshold, otherwise 0
-                            let target = if let Some(&roll_rate) = roll_rates.get(ts) {
-                                if roll_rate.abs() > self.turn_threshold { roll_rate * self.turn_multiplier } else { 0.0 }
-                            } else { 0.0 };
-
-                            // Compute smoothing alpha based on time since previous tilt sample
-                            let alpha = if let Some(prev_ts_val) = prev_tilt_ts_grav {
-                                let dt = (*ts as f64 - prev_ts_val as f64) / 1_000_000.0;
-                                if tau_s <= 0.0 { 1.0 } else { (dt / (tau_s + dt)).max(0.0).min(1.0) }
-                            } else { 1.0 };
-
-                            let smoothed = if let Some(prev) = prev_tilt_smoothed_grav {
-                                prev * (1.0 - alpha) + target * alpha
-                            } else { target };
-
-                            // Apply acceleration/deceleration limit
-                            let mut accel_limited = smoothed;
-                            if self.tilt_accel_limit.is_finite() {
-                                if let Some(prev_tilt) = prev_tilt_smoothed_grav {
-                                    if let Some(prev_ts_val) = prev_tilt_ts_grav {
-                                        let dt = (*ts as f64 - prev_ts_val as f64) / 1_000_000.0;
-                                        if dt > 0.0 {
-                                            let max_change = self.tilt_accel_limit * dt;
-                                            let change = smoothed - prev_tilt;
-                                            if change.abs() > max_change {
-                                                accel_limited = prev_tilt + change.signum() * max_change;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            prev_tilt_smoothed_grav = Some(accel_limited);
-                            prev_tilt_ts_grav = Some(*ts);
-                            dynamic_tilt_deg = accel_limited;
-                        }
-
-                        let total_horizonroll_deg = horizonroll + dynamic_tilt_deg;
-
-                        let locked_ori = smoothed_ori.to_rotation_matrix() * Rotation3::from_axis_angle(&z_axis, -angle_corr + gv[0].simd_atan2(gv[1]) + total_horizonroll_deg * std::f64::consts::PI / 180.0);
-                        *smoothed_ori = UnitQuaternion::from_rotation_matrix(&locked_ori).slerp(&smoothed_ori, 1.0 - horizonlockpercent / 100.0)
-                    }
-                    return;
-                }
-            }
-
-            // Prepare tilt-smoothing state for non-gravity branch
-            let mut prev_tilt_smoothed: Option<f64> = None;
-            let mut prev_tilt_ts: Option<i64> = None;
-
-            for (ts, smoothed_ori) in quats.iter_mut() {
-                let timestamp_ms = *ts as f64 / 1000.0;
-                let video_rotation = keyframes.value_at_gyro_timestamp(&KeyframeType::VideoRotation, timestamp_ms).unwrap_or(compute_params.video_rotation);
-                let horizonroll = keyframes.value_at_gyro_timestamp(&KeyframeType::LockHorizonRoll, timestamp_ms).unwrap_or(self.horizonroll) + video_rotation;
-                let horizonpitch = keyframes.value_at_gyro_timestamp(&KeyframeType::LockHorizonPitch, timestamp_ms).unwrap_or(self.horizonpitch);
-                let lock_pitch = keyframes.value_at_gyro_timestamp(&KeyframeType::LockHorizonPitchEnabled, timestamp_ms).unwrap_or(if self.lock_pitch { 1.0 } else { 0.0 }) != 0.0;
-                let horizonlockpercent = keyframes.value_at_gyro_timestamp(&KeyframeType::LockHorizonAmount, timestamp_ms).unwrap_or(self.horizonlockpercent);
-
-                // Smooth ramping for dynamic tilt
-                let mut dynamic_tilt_deg: f64 = 0.0;
-                if self.automatic_lock {
-                    let target = if let Some(&roll_rate) = roll_rates.get(ts) {
-                        if roll_rate.abs() > self.turn_threshold { roll_rate * self.turn_multiplier } else { 0.0 }
-                    } else { 0.0 };
-
-                    let alpha = if let Some(prev_ts_val) = prev_tilt_ts {
-                        let dt = (*ts as f64 - prev_ts_val as f64) / 1_000_000.0;
-                        if tau_s <= 0.0 { 1.0 } else { (dt / (tau_s + dt)).max(0.0).min(1.0) }
-                    } else { 1.0 };
-
-                    let smoothed = if let Some(prev) = prev_tilt_smoothed {
-                        prev * (1.0 - alpha) + target * alpha
-                    } else { target };
-
-                    // Apply acceleration/deceleration limit
-                    let mut accel_limited = smoothed;
-                    if self.tilt_accel_limit.is_finite() {
-                        if let Some(prev_tilt) = prev_tilt_smoothed {
-                            if let Some(prev_ts_val) = prev_tilt_ts {
-                                let dt = (*ts as f64 - prev_ts_val as f64) / 1_000_000.0;
-                                if dt > 0.0 {
-                                    let max_change = self.tilt_accel_limit * dt;
-                                    let change = smoothed - prev_tilt;
-                                    if change.abs() > max_change {
-                                        accel_limited = prev_tilt + change.signum() * max_change;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    prev_tilt_smoothed = Some(accel_limited);
-                    prev_tilt_ts = Some(*ts);
-                    dynamic_tilt_deg = accel_limited;
-                }
-
-                let total_horizonroll_deg = horizonroll + dynamic_tilt_deg;
-
-                *smoothed_ori = lock_horizon_angle(smoothed_ori, total_horizonroll_deg * std::f64::consts::PI / 180.0, lock_pitch, horizonpitch * std::f64::consts::PI / 180.0).slerp(&smoothed_ori, 1.0 - horizonlockpercent / 100.0);
+                prev_roll = Some(current_roll);
+                prev_ts = Some(*ts);
             }
         }
+
+        let mut prev: Option<(f64, i64)> = None; // the previous tilt and its time
+        times.iter().map(|ts| {
+            // Target tilt (deg): proportional to roll rate if above threshold, otherwise 0
+            let target = if let Some(&roll_rate) = roll_rates.get(ts) {
+                if roll_rate.abs() > self.turn_threshold { roll_rate * self.turn_multiplier } else { 0.0 }
+            } else { 0.0 };
+
+            // Compute smoothing alpha based on time since previous tilt sample
+            let mut accel_limited = target;
+            if let Some((prev_tilt, prev_ts)) = prev {
+                let dt = (*ts as f64 - prev_ts as f64) / 1_000_000.0;
+                let alpha = if tau_s <= 0.0 { 1.0 } else { (dt / (tau_s + dt)).max(0.0).min(1.0) };
+                let smoothed = prev_tilt * (1.0 - alpha) + target * alpha;
+                accel_limited = smoothed;
+
+                // Apply acceleration/deceleration limit
+                if self.tilt_accel_limit.is_finite() && dt > 0.0 {
+                    let max_change = self.tilt_accel_limit * dt;
+                    let change = smoothed - prev_tilt;
+                    if change.abs() > max_change {
+                        accel_limited = prev_tilt + change.signum() * max_change;
+                    }
+                }
+            }
+
+            prev = Some((accel_limited, *ts));
+            accel_limited
+        }).collect()
     }
 
     pub fn interpolate_gravity_vector(gravs: &crate::gyro_source::TimeVec, timestamp_us: i64) -> Option<Vector3<f64>> {

@@ -180,19 +180,20 @@ impl Smoothing {
         let ranges = params.trim_ranges_motion_us();
         let identity_quat = Quat64::identity();
 
-        let mut max_pitch = 0.0;
-        let mut max_yaw = 0.0;
-        let mut max_roll = 0.0;
-
-        for (timestamp, quat) in smoothed_quats.iter() {
+        // afterwedd: on several threads, the largest of all of them is the same whatever their order. The two are of the same
+        // times, but for the ones a smoothing of parts leaves out
+        use rayon::prelude::*;
+        let same_times = smoothed_quats.times() == quats.times();
+        let (max_pitch, max_yaw, max_roll) = smoothed_quats.times().par_iter().with_min_len(4096).zip(smoothed_quats.as_slice().par_iter()).enumerate().filter_map(|(i, (timestamp, quat))| {
             let within_range = ranges.is_empty() || ranges.iter().any(|x| timestamp >= &x.0 && timestamp <= &x.1);
-            if within_range {
-                let dist = quat.inverse() * quats.get(timestamp).unwrap_or(&identity_quat);
-                let euler_dist = dist.euler_angles();
-                if euler_dist.2.abs() > max_roll  { max_roll  = euler_dist.2.abs(); }
-                if euler_dist.0.abs() > max_pitch { max_pitch = euler_dist.0.abs(); }
-                if euler_dist.1.abs() > max_yaw   { max_yaw   = euler_dist.1.abs(); }
-            }
+            if !within_range { return None; }
+            let org = if same_times { &quats.as_slice()[i] } else { quats.get(timestamp).unwrap_or(&identity_quat) };
+            let dist = quat.inverse() * org;
+            let euler_dist = dist.euler_angles();
+            Some((euler_dist.0.abs(), euler_dist.1.abs(), euler_dist.2.abs()))
+        }).fold(|| (0.0f64, 0.0f64, 0.0f64), |m, x| largest(m, x)).reduce(|| (0.0, 0.0, 0.0), |m, x| largest(m, x));
+        fn largest(m: (f64, f64, f64), x: (f64, f64, f64)) -> (f64, f64, f64) {
+            (if x.0 > m.0 { x.0 } else { m.0 }, if x.1 > m.1 { x.1 } else { m.1 }, if x.2 > m.2 { x.2 } else { m.2 })
         }
 
         const RAD2DEG: f64 = 180.0 / std::f64::consts::PI;

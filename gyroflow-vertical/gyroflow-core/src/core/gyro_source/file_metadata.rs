@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
-use parking_lot::RwLock;
 use std::sync::Arc;
 
 use crate::camera_identifier::CameraIdentifier;
@@ -173,6 +172,15 @@ pub struct FileMetadata {
     pub trim_segments:       Option<super::TrimSegments>,
 }
 impl FileMetadata {
+    /// afterwedd: about how much memory it takes, in bytes: what grows with the clip's length
+    pub fn approximate_size(&self) -> usize {
+        self.raw_imu.len() * std::mem::size_of::<TimeIMU>()
+            + (self.quaternions.len() + self.gravity_vectors.as_ref().map_or(0, |x| x.len()) + self.image_orientations.as_ref().map_or(0, |x| x.len())) * 56
+            + self.lens_params.len() * (std::mem::size_of::<LensParams>() + 16) + self.lens_params.values().next().map_or(0, |x| x.distortion_coefficients.len() * 8) * self.lens_params.len()
+            + self.lens_positions.len() * 24 + self.per_frame_time_offsets.len() * 8
+            + self.camera_stab_data.len() * 256 + self.lens_breathing.len() * 64
+            + self.mesh_correction.tables.len() * 13_000 + self.mesh_correction.frames.len() * 128
+    }
     pub fn thin(&self) -> Self {
         Self {
             imu_orientation:         self.imu_orientation.clone(),
@@ -327,6 +335,23 @@ pub struct MeshTable {
     /// `forward` for the kernels, which refine every inverse lookup against it; empty when the inverse alone is
     /// accurate enough (`sony::MESH_REFINE_THRESHOLD_PX`), which spares two spline evaluations per pixel
     pub refinement: Vec<f32>,
+    /// afterwedd: the three of them with their patches (`patched`)
+    #[serde(skip)]
+    pub patched: std::sync::OnceLock<Box<PatchedMesh>>,
+}
+/// afterwedd: a mesh table's blocks with their patches (`splines::with_patches`), which the lookups take
+#[derive(Default, Clone, Debug)]
+pub struct PatchedMesh { pub forward: Vec<f64>, pub inverse: Vec<f32>, pub refinement: Vec<f32> }
+impl MeshTable {
+    /// Its blocks with their patches: kept when it's one of a few, and made each time in a clip whose lens moves all the
+    /// time, with a table for every frame, where they'd be most of its memory. They take microseconds
+    fn patched(&self, keep: bool) -> std::borrow::Cow<'_, PatchedMesh> {
+        let make = || {
+            let f32s = |block: &[f32]| -> Vec<f32> { splines::with_patches(&block.iter().map(|v| *v as f64).collect::<Vec<_>>()).into_iter().map(|v| v as f32).collect() };
+            PatchedMesh { forward: splines::with_patches(&self.forward), inverse: f32s(&self.inverse), refinement: f32s(&self.refinement) }
+        };
+        if keep { std::borrow::Cow::Borrowed(self.patched.get_or_init(|| Box::new(make()))) } else { std::borrow::Cow::Owned(make()) }
+    }
 }
 
 /// The correction of one frame
@@ -371,8 +396,9 @@ impl MeshCorrections {
     pub fn has_focal_plane(&self, frame: usize) -> bool {
         self.frame(frame).map_or(false, |f| f.has_focal_plane())
     }
-    fn table_of(&self, f: &MeshFrame) -> Option<&MeshTable> {
-        self.tables.get(f.table? as usize)
+    fn table_of(&self, f: &MeshFrame) -> Option<std::borrow::Cow<'_, PatchedMesh>> {
+        const KEPT: usize = 256;
+        Some(self.tables.get(f.table? as usize)?.patched(self.tables.len() <= KEPT))
     }
     /// Adds a table unless an equal one (by `key`) is already there, and returns its index. `cache` maps the keys of
     /// the tables added so far
@@ -410,8 +436,8 @@ impl MeshCorrections {
     pub fn kernel_buffer(&self, frame: usize) -> Vec<f32> {
         let Some(f) = self.frame(frame) else { return Vec::new() };
         let table = self.table_of(f);
-        let inverse: &[f32] = table.map_or(&[], |t| t.inverse.as_slice());
-        let refinement: &[f32] = table.map_or(&[], |t| t.refinement.as_slice());
+        let inverse: &[f32] = table.as_ref().map_or(&[], |t| t.inverse.as_slice());
+        let refinement: &[f32] = table.as_ref().map_or(&[], |t| t.refinement.as_slice());
         let mut buf = Vec::with_capacity(inverse.len().max(MESH_HEADER) + f.focal_plane.len().max(4) + refinement.len().max(1));
         Self::push_block(&mut buf, inverse, f, |v| v as f32);
         Self::push_focal_plane(&mut buf, f, |v| v as f32);
@@ -426,7 +452,8 @@ impl MeshCorrections {
     /// `undistort_points` applies. `None` when the frame has no correction
     pub fn forward_mesh(&self, frame: usize) -> Option<Vec<f64>> {
         let f = self.frame(frame)?;
-        let forward: &[f64] = self.table_of(f).map_or(&[], |t| t.forward.as_slice());
+        let table = self.table_of(f);
+        let forward: &[f64] = table.as_ref().map_or(&[], |t| t.forward.as_slice());
         let mut buf = Vec::with_capacity(forward.len().max(MESH_HEADER) + f.focal_plane.len().max(4));
         Self::push_block(&mut buf, forward, f, |v| v);
         Self::push_focal_plane(&mut buf, f, |v| v);
@@ -483,7 +510,7 @@ impl MeshCorrections {
             for v in &forward { hasher.update(&v.to_bits().to_le_bytes()); }
             hasher.update(&[refinement.is_empty() as u8]);
             let key = hasher.finalize();
-            Some(out.intern(key, cache, || MeshTable { forward, inverse, refinement }))
+            Some(out.intern(key, cache, || MeshTable { forward, inverse, refinement, ..Default::default() }))
         } else {
             None
         };
@@ -516,28 +543,30 @@ impl FileMotion {
 }
 
 // Make a thread-safe read-only wrapper for FileMetadata, because once it's read, it's never changed
-#[derive(Clone)]
-pub struct ReadOnlyFileMetadata(pub Arc<RwLock<FileMetadata>>);
-impl Default for ReadOnlyFileMetadata {
-    fn default() -> Self {
-        Self(Arc::new(RwLock::new(Default::default())))
-    }
-}
+// afterwedd: without a lock, as it's never written, so it's the one the cache of the parsed files has
+// (`GyroSource::parse_telemetry_file`) and not a copy: a clip's metadata is its largest part, and every effect had its own
+#[derive(Clone, Default)]
+pub struct ReadOnlyFileMetadata(pub Arc<FileMetadata>);
 impl From<FileMetadata> for ReadOnlyFileMetadata {
     fn from(v: FileMetadata) -> Self {
-        Self(Arc::new(RwLock::new(v)))
+        Self(Arc::new(v))
+    }
+}
+impl From<Arc<FileMetadata>> for ReadOnlyFileMetadata {
+    fn from(v: Arc<FileMetadata>) -> Self {
+        Self(v)
     }
 }
 impl ReadOnlyFileMetadata {
-    pub fn read(&self) -> parking_lot::RwLockReadGuard<'_, FileMetadata> {
-        self.0.read()
+    pub fn read(&self) -> &FileMetadata {
+        &self.0
     }
     /// Changes the metadata into a copy of its own, never in place: every clone of a `GyroSource` shares the one it
     /// was cloned with (a render queue job's, a running analysis's), and a change is only ever meant for this one
     fn modify(&mut self, f: impl FnOnce(&mut FileMetadata)) {
-        let mut md = self.0.read().clone();
+        let mut md = FileMetadata::clone(&self.0);
         f(&mut md);
-        self.0 = Arc::new(RwLock::new(md));
+        self.0 = Arc::new(md);
     }
     pub fn set_raw_imu(&mut self, v: Vec<TimeIMU>) {
         self.modify(|md| md.raw_imu = v);
@@ -559,19 +588,19 @@ impl ReadOnlyFileMetadata {
     }
     /// A copy of the metadata with `motion` back in
     pub fn with_motion(&self, motion: &FileMotion) -> FileMetadata {
-        let mut md = self.0.read().clone();
+        let mut md = FileMetadata::clone(&self.0);
         motion.clone().put_into(&mut md);
         md
     }
 }
 impl serde::Serialize for ReadOnlyFileMetadata {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: serde::Serializer {
-        self.0.read().serialize(serializer)
+        self.0.serialize(serializer)
     }
 }
 impl<'de> serde::Deserialize<'de> for ReadOnlyFileMetadata {
 	fn deserialize<D>(deserializer: D) -> Result<Self, D::Error> where D: serde::Deserializer<'de> {
-        Ok(Self(Arc::new(RwLock::new(FileMetadata::deserialize(deserializer)?))))
+        Ok(Self(Arc::new(FileMetadata::deserialize(deserializer)?)))
     }
 }
 // ------------- ReadOnlyFileMetadata -------------

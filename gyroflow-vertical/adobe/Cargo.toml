@@ -27,6 +27,10 @@ log-panics = { version = "2.1", features = ["with-backtrace"]}
 [patch."https://github.com/gyroflow/gyroflow.git"]
 gyroflow-core = { path = "../gyroflow-core/src/core" }
 
+# afterwedd: modified copy of telemetry-parser (reads only what a clip needs, on all cores), see ../telemetry-parser/README.afterwedd.md
+[patch."https://github.com/AdrianEddy/telemetry-parser.git"]
+telemetry-parser = { path = "../telemetry-parser" }
+
 [build-dependencies]
 #pipl = { path = "../../after-effects/pipl" }
 pipl = "0.1"

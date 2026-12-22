@@ -289,7 +289,7 @@ impl SmoothingAlgorithm for Optimal {
         log::debug!("Optimal path: {n} nodes ({h:.4} s apart), {} frames, {stats:?}, {:.1} ms", frames.len(), started.elapsed().as_secs_f64() * 1000.0);
 
         let a = path::intervals(&smoothed);
-        quats.keys().map(|&ts| (ts, path::sample(&smoothed, &a, (ts as f64 / 1000.0 - node_times[0]) / (h * 1000.0)))).collect::<BTreeMap<i64, Quat64>>()
+        quats.keys().map(|&ts| (ts, path::sample(&smoothed, &a, (ts as f64 / 1000.0 - node_times[0]) / (h * 1000.0)))).collect()
     }
 }
 
