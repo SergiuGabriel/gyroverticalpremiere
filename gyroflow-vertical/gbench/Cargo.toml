@@ -1,0 +1,31 @@
+[package]
+name = "gbench"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["new"]
+new = []
+
+[dependencies]
+serde_json = "1"
+gyroflow-core = { path = "../gyroflow-core/src/core", default-features = false, features = ["cache-gyro-metadata"] }
+log = { version = "0.4", features = ["std"] }
+
+gyroflow-plugin-base = { path = "../common" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+half = "2.7"
+objc2 = "0.6"
+objc2-metal = "0.3"
+
+[patch."https://github.com/gyroflow/gyroflow.git"]
+gyroflow-core = { path = "../gyroflow-core/src/core" }
+
+[profile.release]
+debug = 0
+incremental = false
+codegen-units = 16
+
+[patch."https://github.com/AdrianEddy/telemetry-parser.git"]
+telemetry-parser = { path = "../telemetry-parser" }

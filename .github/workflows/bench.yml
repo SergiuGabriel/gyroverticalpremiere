@@ -1,0 +1,24 @@
+# Unealta de test pe Mac: calculul Gyroflow din bufferele Metal, fara Premiere
+name: Metal test tool
+on: [workflow_dispatch, push]
+jobs:
+  macos:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - name: Build
+        working-directory: gyroflow-vertical/gbench
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          mkdir -p lib && cp "$(xcrun --show-sdk-path)/System/Library/Frameworks/OpenCL.framework/OpenCL.tbd" lib/libOpenCL.tbd
+          export RUSTFLAGS="-L $PWD/lib"
+          cargo build --release --target aarch64-apple-darwin --bin metal
+          mkdir out && cp target/aarch64-apple-darwin/release/metal out/ && codesign --force -s - out/metal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: metal-test
+          path: gyroflow-vertical/gbench/out/*
