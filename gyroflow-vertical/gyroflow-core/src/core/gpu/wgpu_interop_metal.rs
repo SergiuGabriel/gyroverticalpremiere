@@ -28,7 +28,8 @@ pub fn create_metal_texture_from_buffer(buffer: *mut std::ffi::c_void, width: u3
     unsafe { texture_descriptor.setDepth(1) };
     texture_descriptor.setTextureType(MTLTextureType::Type2D);
     texture_descriptor.setPixelFormat(format_wgpu_to_metal(format));
-    texture_descriptor.setStorageMode(buf.storageMode());
+    // afterwedd: all of them must be the buffer's: where it is, how the CPU caches it, whether Metal tracks its hazards
+    texture_descriptor.setResourceOptions(buf.resourceOptions());
     texture_descriptor.setUsage(usage | MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite | MTLTextureUsage::RenderTarget);
 
     buf.newTextureWithDescriptor_offset_bytesPerRow(&texture_descriptor, 0, stride as usize)
