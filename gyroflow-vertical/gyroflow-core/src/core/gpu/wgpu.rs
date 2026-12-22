@@ -47,6 +47,10 @@ struct Direct {
     /// The output of the tests, which have their frames in the host memory
     #[allow(dead_code)]
     own_output: Option<wgpu::Buffer>,
+    /// The input when the host renders in place (Premiere may): the pixels read must not be the ones already written, so
+    /// the frame is copied here first. The buffer, and the texture over it
+    #[allow(dead_code)]
+    own_input: std::sync::OnceLock<Option<(wgpu::Buffer, wgpu::Texture)>>,
     /// The first frame is looked at: if it's refused, the wrapper that goes through the textures takes over
     checked: std::sync::atomic::AtomicBool,
     fallback: std::sync::OnceLock<Option<Box<WgpuWrapper>>>,
@@ -588,6 +592,7 @@ impl WgpuWrapper {
                     buf_nodes: device.create_buffer(&wgpu::BufferDescriptor { size: (nodes.0 * nodes.1 * 8) as _, usage: BufferUsages::STORAGE, label: None, mapped_at_creation: false }),
                     // GYROFLOW_TEST_DIRECT=refused: a buffer that can't be bound, for the test of what happens then
                     own_output: in_memory.then(|| device.create_buffer(&wgpu::BufferDescriptor { size: out_size, usage: if std::env::var("GYROFLOW_TEST_DIRECT").as_deref() == Ok("refused") { BufferUsages::COPY_SRC } else { BufferUsages::STORAGE | BufferUsages::COPY_SRC }, label: None, mapped_at_creation: false })),
+                    own_input: Default::default(),
                     checked: Default::default(),
                     fallback: Default::default(),
                     made_of: (*params, wgpu_format.2, distortion_model.clone(), digital_lens.clone(), asked_drawing_len),
@@ -701,11 +706,20 @@ impl WgpuWrapper {
     }
 
     /// The host's buffers of a frame as `undistort_direct` takes them: the input as a texture over it, the output as it is
-    fn direct_frame(&self, direct: &Direct, buffers: &Buffers) -> Option<(wgpu::Texture, wgpu::Buffer)> {
+    fn direct_frame(&self, direct: &Direct, buffers: &Buffers, encoder: &mut wgpu::CommandEncoder) -> Option<(wgpu::Texture, wgpu::Buffer)> {
         match (&buffers.input.data, &buffers.output.data) {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             (BufferSource::MetalBuffer { buffer: input, .. }, BufferSource::MetalBuffer { buffer: output, .. }) => {
                 let (w, h) = (buffers.input.size.0 as u32, buffers.input.size.1 as u32);
+                if input == output {
+                    let stride = buffers.input.size.2 as u32;
+                    let Some((copy, texture)) = direct.own_input.get_or_init(|| super::wgpu_interop_metal::create_buffer_and_texture(&self.device, w, h, stride, self.pixel_format)).as_ref() else {
+                        log::error!("Failed to create the copy of the input buffer!");
+                        return None;
+                    };
+                    encoder.copy_buffer_to_buffer(&super::wgpu_interop_metal::create_buffer_from_metal(&self.device, *input, self.in_size, BufferUsages::COPY_SRC), 0, copy, 0, self.in_size);
+                    return Some((texture.clone(), super::wgpu_interop_metal::create_buffer_from_metal(&self.device, *output, self.out_size, BufferUsages::STORAGE)));
+                }
                 let Some(texture) = super::wgpu_interop_metal::create_metal_texture_from_buffer(*input, w, h, buffers.input.size.2 as u32, self.pixel_format, objc2_metal::MTLTextureUsage::ShaderRead) else {
                     log::error!("Failed to create a Metal texture over the input buffer!");
                     return None;
@@ -764,7 +778,7 @@ impl WgpuWrapper {
         match &self.pipeline {
             PipelineType::None => { },
             PipelineType::Direct(d) => {
-                let Some((input, output)) = self.direct_frame(d, buffers) else {
+                let Some((input, output)) = self.direct_frame(d, buffers, &mut encoder) else {
                     drop(error_scope);
                     return self.through_textures(d, buffers, itm, drawing_buffer);
                 };

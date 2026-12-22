@@ -35,6 +35,16 @@ pub fn create_metal_texture_from_buffer(buffer: *mut std::ffi::c_void, width: u3
     buf.newTextureWithDescriptor_offset_bytesPerRow(&texture_descriptor, 0, stride as usize)
 }
 
+/// afterwedd: a buffer of ours on the GPU, for a copy of a host's one, and the texture over it
+pub fn create_buffer_and_texture(device: &Device, width: u32, height: u32, stride: u32, format: wgpu::TextureFormat) -> Option<(wgpu::Buffer, wgpu::Texture)> {
+    let size = stride as usize * height as usize;
+    let buffer = unsafe { device.as_hal::<Metal>().and_then(|device| device.raw_device().newBufferWithLength_options(size, MTLResourceOptions::StorageModePrivate)) }?;
+    let raw = Retained::as_ptr(&buffer) as *mut std::ffi::c_void;
+    let texture = create_metal_texture_from_buffer(raw, width, height, stride, format, MTLTextureUsage::ShaderRead)?;
+    let texture = create_texture_from_metal(device, Retained::as_ptr(&texture) as *mut std::ffi::c_void, width, height, format, wgpu::TextureUsages::TEXTURE_BINDING);
+    Some((create_buffer_from_metal(device, raw, size as u64, wgpu::BufferUsages::COPY_DST), texture))
+}
+
 fn retain_texture(ptr: *mut std::ffi::c_void) -> Retained<ProtocolObject<dyn MTLTexture>> {
     unsafe {
         Retained::retain(ptr as *mut ProtocolObject<dyn MTLTexture>)
