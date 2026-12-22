@@ -5,7 +5,7 @@ on: [workflow_dispatch, push]
 
 jobs:
   macos:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     defaults:
       run:
         working-directory: gyroflow-vertical
@@ -21,7 +21,7 @@ jobs:
             ~/.cargo
             gyroflow-vertical/target
             gyroflow-vertical/ext
-          key: macos-adobe-vertical-0
+          key: macos-adobe-vertical-intel-0
 
       - name: Dependencies
         run: just install-deps
