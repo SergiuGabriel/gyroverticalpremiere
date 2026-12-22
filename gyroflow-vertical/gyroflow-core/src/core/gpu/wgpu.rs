@@ -28,6 +28,9 @@ enum PipelineType {
     Direct(Direct)
 }
 
+/// afterwedd: the GPU's driver refused a direct frame: from then on they all go through the textures
+static DIRECT_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// afterwedd: a frame straight from the host's buffer to the host's buffer (`undistort_direct` in the kernel), without the two
 /// textures and the copies in and out of them. The host's buffers are others for every frame, so they're bound as they come
 struct Direct {
@@ -43,14 +46,18 @@ struct Direct {
     buf_nodes: wgpu::Buffer,
     /// The output of the tests, which have their frames in the host memory
     #[allow(dead_code)]
-    own_output: Option<wgpu::Buffer>
+    own_output: Option<wgpu::Buffer>,
+    /// The first frame is looked at: if it's refused, the wrapper that goes through the textures takes over
+    checked: std::sync::atomic::AtomicBool,
+    fallback: std::sync::OnceLock<Option<Box<WgpuWrapper>>>,
+    made_of: (KernelParams, bool, DistortionModel, Option<DistortionModel>, usize)
 }
 impl Direct {
     /// Whether the frames can be rendered so: on an Apple GPU, whose memory the host's buffers are in, from any place in them
     fn supports(adapter: &Adapter, buffers: &Buffers, format: wgpu::TextureFormat, params: &KernelParams) -> bool {
         let format_ok = matches!(format, wgpu::TextureFormat::Rgba32Float | wgpu::TextureFormat::Rgba16Float);
         // Not with a digital lens, whose warps have kinks
-        if !format_ok || params.interpolation != 8 || (params.flags & (8 | 2 | 1)) != 0 { return false; }
+        if !format_ok || params.interpolation != 8 || (params.flags & (8 | 2 | 1)) != 0 || DIRECT_OFF.load(SeqCst) { return false; }
         match (&buffers.input.data, &buffers.output.data) {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             (BufferSource::MetalBuffer { .. }, BufferSource::MetalBuffer { .. }) => {
@@ -309,6 +316,7 @@ impl WgpuWrapper {
 
     pub fn new(params: &KernelParams, wgpu_format: (wgpu::TextureFormat, &str, bool), distortion_model: DistortionModel, digital_lens: Option<DistortionModel>, buffers: &Buffers, mut drawing_len: usize) -> Result<Self, WgpuError> {
         let max_matrix_count = 16 * if (params.flags & 16) == 16 { params.width } else { params.height } as usize;
+        let asked_drawing_len = drawing_len;
 
         if params.height < 4 || params.output_height < 4 || buffers.input.size.0 < 16 || buffers.input.size.2 < 16 || buffers.output.size.0 < 16 || buffers.output.size.2 < 16 || params.width > 16384 || params.output_width > 16384 {
             return Err(WgpuError::ParamCheck);
@@ -451,6 +459,7 @@ impl WgpuWrapper {
             let backend = adapter.get_info().backend;
             let direct = Direct::supports(&adapter, buffers, wgpu_format.0, params);
             let in_memory = matches!(buffers.input.data, BufferSource::Cpu { .. });
+            let error_scope = direct.then(|| device.push_error_scope(wgpu::ErrorFilter::Validation));
             let in_texture = if direct && !in_memory { TextureHolder::default() } else { init_texture(&device, backend, &buffers.input, wgpu_format.0, true) };
             let out_texture = if direct { TextureHolder::default() } else { init_texture(&device, backend, &buffers.output, wgpu_format.0, false) };
 
@@ -577,7 +586,11 @@ impl WgpuWrapper {
                     pixels: Direct::pipeline(&device, &pipeline_layout, &shader, "undistort_direct", &constants),
                     rest: Default::default(),
                     buf_nodes: device.create_buffer(&wgpu::BufferDescriptor { size: (nodes.0 * nodes.1 * 8) as _, usage: BufferUsages::STORAGE, label: None, mapped_at_creation: false }),
-                    own_output: in_memory.then(|| device.create_buffer(&wgpu::BufferDescriptor { size: out_size, usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC, label: None, mapped_at_creation: false })),
+                    // GYROFLOW_TEST_DIRECT=refused: a buffer that can't be bound, for the test of what happens then
+                    own_output: in_memory.then(|| device.create_buffer(&wgpu::BufferDescriptor { size: out_size, usage: if std::env::var("GYROFLOW_TEST_DIRECT").as_deref() == Ok("refused") { BufferUsages::COPY_SRC } else { BufferUsages::STORAGE | BufferUsages::COPY_SRC }, label: None, mapped_at_creation: false })),
+                    checked: Default::default(),
+                    fallback: Default::default(),
+                    made_of: (*params, wgpu_format.2, distortion_model.clone(), digital_lens.clone(), asked_drawing_len),
                     coeffs: buf_coeffs.clone(),
                     layout: bind_group_layout,
                     pipeline_layout: pipeline_layout.clone(),
@@ -657,6 +670,12 @@ impl WgpuWrapper {
                 }
             };
 
+            if let Some(error) = error_scope.and_then(|x| pollster::block_on(x.pop())) {
+                log::error!("The direct kernel isn't for this GPU, going through textures: {error:?}");
+                DIRECT_OFF.store(true, SeqCst);
+                return Self::new(params, wgpu_format, distortion_model, digital_lens, buffers, asked_drawing_len);
+            }
+
             Ok(Self {
                 device,
                 queue,
@@ -699,7 +718,22 @@ impl WgpuWrapper {
         }
     }
 
+    /// The frame a direct wrapper couldn't render, and the ones after it, through textures
+    fn through_textures(&self, direct: &Direct, buffers: &mut Buffers, itm: &crate::stabilization::FrameTransform, drawing_buffer: &[u8]) -> bool {
+        let wrapper = direct.fallback.get_or_init(|| {
+            DIRECT_OFF.store(true, SeqCst);
+            let (params, signed, model, digital, drawing_len) = &direct.made_of;
+            Self::new(params, (self.pixel_format, "f32", *signed), model.clone(), digital.clone(), buffers, *drawing_len).map_err(|e| log::error!("Failed to go through textures: {e:?}")).ok().map(Box::new)
+        });
+        wrapper.as_ref().is_some_and(|x| x.undistort_image(buffers, itm, drawing_buffer))
+    }
+
     pub fn undistort_image(&self, buffers: &mut Buffers, itm: &crate::stabilization::FrameTransform, drawing_buffer: &[u8]) -> bool {
+        let mut error_scope = None;
+        if let PipelineType::Direct(d) = &self.pipeline {
+            if d.fallback.get().is_some() { return self.through_textures(d, buffers, itm, drawing_buffer); }
+            if !d.checked.swap(true, SeqCst) { error_scope = Some(self.device.push_error_scope(wgpu::ErrorFilter::Validation)); }
+        }
         let matrices = bytemuck::cast_slice(&itm.matrices);
 
         let in_size = (buffers.input.size.2 * buffers.input.size.1) as u64;
@@ -730,7 +764,10 @@ impl WgpuWrapper {
         match &self.pipeline {
             PipelineType::None => { },
             PipelineType::Direct(d) => {
-                let Some((input, output)) = self.direct_frame(d, buffers) else { return false; };
+                let Some((input, output)) = self.direct_frame(d, buffers) else {
+                    drop(error_scope);
+                    return self.through_textures(d, buffers, itm, drawing_buffer);
+                };
                 let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: None,
                     layout: &d.layout,
@@ -801,6 +838,12 @@ impl WgpuWrapper {
         };
 
         let sub_index = self.queue.submit(Some(encoder.finish()));
+        if let (Some(scope), PipelineType::Direct(d)) = (error_scope, &self.pipeline) {
+            if let Some(error) = pollster::block_on(scope.pop()) {
+                log::error!("The direct frame was refused, going through textures: {error:?}");
+                return self.through_textures(d, buffers, itm, drawing_buffer);
+            }
+        }
 
         match &mut buffers.output.data {
             BufferSource::Cpu { buffer, .. } => {
