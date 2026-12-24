@@ -15,6 +15,7 @@ use lru::LruCache;
 use parking_lot::{ Condvar, Mutex };
 use std::collections::{ HashMap, HashSet };
 use std::sync::{ Arc, OnceLock };
+use std::sync::atomic::{ AtomicBool, Ordering::Relaxed };
 use std::time::{ Duration, Instant };
 
 /// A stabilization computed by another instance, with what that instance's parameters gave its keyframes (the plugin's
@@ -25,6 +26,10 @@ type Loaded = (StabilizationManager, telemetry_parser::util::VideoMetadata, Opti
 
 struct Slot {
     result: Mutex<Option<Option<Loaded>>>, // None: still loading; Some(None): failed
+    /// Somebody waits for it: it goes on with all there is, and only as far as reading the video
+    hurry: Arc<AtomicBool>,
+    /// The video as it was read, while its stabilization is being computed
+    read: Mutex<Option<(StabilizationManager, telemetry_parser::util::VideoMetadata)>>,
     done: Condvar,
     used: Mutex<Instant>,
 }
@@ -157,7 +162,8 @@ pub fn prepare(clip: Upcoming, manager_cache: &Mutex<LruCache<String, Arc<Stabil
                 impl Drop for Large { fn drop(&mut self) { if self.0 { engine().lock().large = false; } } }
                 let _large = Large(job.large);
                 let run = std::panic::AssertUnwindSafe(|| match &pool {
-                    Ok(pool) => pool.install(|| run(job, path)),
+                    // (the threads were maybe in a hurry for the clip before)
+                    Ok(pool) => { pool.broadcast(|_| gyroflow_core::set_background_priority()); pool.install(|| run(job, path)) }
                     Err(_) => run(job, path)
                 });
                 if std::panic::catch_unwind(run).is_err() { log::error!("Failed to prepare a clip"); }
@@ -189,14 +195,15 @@ fn run(job: Job, path: String) {
     let slot = {
         let mut e = engine().lock();
         if e.slots.contains_key(&path) { None } else {
-            let slot = Arc::new(Slot { result: Mutex::new(None), done: Condvar::new(), used: Mutex::new(Instant::now()) });
+            let slot = Arc::new(Slot { result: Mutex::new(None), hurry: Default::default(), read: Mutex::new(None), done: Condvar::new(), used: Mutex::new(Instant::now()) });
             e.slots.insert(path.clone(), slot.clone());
             Some(slot)
         }
     };
     let _failed = slot.as_deref().map(Failed);
     let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-    gyroflow_core::in_background(THREADS, || {
+    let hurry = slot.as_ref().map(|x| x.hurry.clone()).unwrap_or_default();
+    gyroflow_core::in_background(THREADS, hurry.clone(), || {
         let t0 = Instant::now();
         let mut loaded = None;
         if slot.is_some() {
@@ -209,6 +216,14 @@ fn run(job: Job, path: String) {
             });
             note(format!("in fundal: {name} citit in {:.0} ms{}", t0.elapsed().as_secs_f64() * 1000.0, if res.is_ok() { "" } else { " (esuat)" }));
             let Ok(md) = res else { return };
+            // Waited for: whoever waits computes the rest with all the threads there are, faster than it's done here
+            if let Some(slot) = slot.as_ref().filter(|x| x.hurry.load(Relaxed)) { *slot.result.lock() = Some(Some((stab, md, None))); slot.done.notify_all(); return; }
+            // Not yet: the clip could be reached while the rest is being computed
+            if let Some(slot) = &slot {
+                *slot.read.lock() = Some((stab.get_cloned(), md.clone()));
+                drop(slot.result.lock()); // whoever has just looked is waiting by now
+                slot.done.notify_all();
+            }
             loaded = Some((stab, md));
         }
         // The stabilization is computed on a stabilization of its own loaded the same way (what's read is shared), never the
@@ -232,7 +247,7 @@ fn run(job: Job, path: String) {
         }
         // For the next effect on the file that's set up (`stab_manager`)
         if let Some(c) = &speculative { computed().lock().put(path.clone(), c.clone()); }
-        if let (Some(slot), Some((stab, md))) = (&slot, loaded) { *slot.result.lock() = Some(Some((stab, md, speculative))); }
+        if let (Some(slot), Some((stab, md))) = (&slot, loaded) { *slot.result.lock() = Some(Some((stab, md, speculative))); *slot.read.lock() = None; }
     });
     // Far from the playhead it stays on the disk only, where that's used
     let mut e = engine().lock();
@@ -264,9 +279,15 @@ impl Engine {
 pub fn take(path: &str) -> Option<Loaded> {
     let slot = engine().lock().slots.get(path).cloned()?;
     let t0 = Instant::now();
+    slot.hurry.store(true, Relaxed);
     let loaded = {
         let mut r = slot.result.lock();
         while r.is_none() {
+            // Read already, and being computed at the pace of the background: computed here instead
+            if let Some((stab, md)) = slot.read.lock().as_ref().map(|x| (x.0.get_cloned(), x.1.clone())) {
+                note(format!("clip nou {}: citit din timp", path.rsplit('/').next().unwrap_or(path)));
+                return Some((stab, md, None));
+            }
             if slot.done.wait_for(&mut r, Duration::from_secs(60)).timed_out() { break; }
         }
         match r.as_ref() {

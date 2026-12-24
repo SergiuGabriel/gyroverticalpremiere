@@ -1192,6 +1192,7 @@ impl GyroSource {
         }
     }
     pub fn integrate(&mut self) {
+        crate::rush_if_waited();
         let file_metadata = self.file_metadata.read();
         // A video cut from recordings is integrated segment by segment, each from its own data: its motion is of another
         // moment than the segment's before it, and an integration across the boundary would carry that one's

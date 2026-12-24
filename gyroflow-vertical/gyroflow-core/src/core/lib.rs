@@ -3207,18 +3207,31 @@ pub fn frame_at_timestamp(timestamp_ms: f64, fps: f64) -> i32 { (timestamp_ms * 
 
 thread_local! { static IN_BACKGROUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 /// afterwedd: runs `f`, work nobody waits for, in the thread pool of the caller instead of the program's, its file reads and
-/// all: `threads` of them at most, that give way to the rest (`set_background_priority`)
-pub fn in_background<R>(threads: usize, f: impl FnOnce() -> R) -> R {
+/// all: `threads` of them at most, that give way to the rest (`set_background_priority`). Until `hurry` is set, when
+/// somebody waits for it after all
+pub fn in_background<R>(threads: usize, hurry: Arc<AtomicBool>, f: impl FnOnce() -> R) -> R {
     struct Restore(bool);
     impl Drop for Restore { fn drop(&mut self) { IN_BACKGROUND.with(|x| x.set(self.0)); } }
     let _restore = Restore(IN_BACKGROUND.with(|x| x.replace(true)));
-    telemetry_parser::parallel::with_threads(threads, set_background_priority, f)
+    telemetry_parser::parallel::with_limit(telemetry_parser::parallel::Limit { threads, start: set_background_priority, hurry, rush: set_waited_priority }, f)
 }
 pub fn is_in_background() -> bool { IN_BACKGROUND.with(|x| x.get()) }
 /// The current thread runs when the ones the user waits for don't need the processor
 pub fn set_background_priority() {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0); }
+}
+/// Work that began in the background goes on at once on the threads it has, when somebody waits for it by now
+pub(crate) fn rush_if_waited() {
+    if is_in_background() && telemetry_parser::parallel::hurried() {
+        set_waited_priority();
+        if rayon::current_thread_index().is_some() { rayon::broadcast(|_| set_waited_priority()); }
+    }
+}
+/// The current thread does what the user waits for
+pub fn set_waited_priority() {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0); }
 }
 
 pub fn run_threaded<F>(cb: F) where F: FnOnce() + Send + 'static {
