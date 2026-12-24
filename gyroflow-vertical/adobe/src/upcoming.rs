@@ -1,12 +1,12 @@
 //! afterwedd: the clips of the sequence with the effect, found on the timeline and prepared in the background with their own
 //! settings (`gyroflow_plugin_base::preload`), so playback doesn't stop at the first frame of each. Also the ones the playhead
 //! is far from, and the ones after a stretch without the effect: the sequence is looked through a little at every frame that's
-//! rendered, the nearest clips first.
+//! rendered, the nearest clips first, and each clip is prepared when the host makes an instance for it.
 
 use premiere as pr;
 use gyroflow_plugin_base::*;
 use gyroflow_plugin_base::preload::{ self, SpecInput, Upcoming };
-use super::{ parameters::*, premiere::motion_rotation, sequence_data, CrossThreadInstance, EffectKey, StoredParams };
+use super::{ parameters::*, premiere::{ motion_rotation, perf_log }, sequence_data, CrossThreadInstance, EffectKey, StoredParams };
 use std::collections::{ HashMap, HashSet };
 use std::sync::{ Arc, Mutex };
 use std::time::{ Duration, Instant };
@@ -59,6 +59,40 @@ struct Timeline {
 }
 static TIMELINES: Mutex<Option<HashMap<i32, Timeline>>> = Mutex::new(None);
 
+/// The host made an instance, for the effect of a clip. It does for all the clips of a sequence when it opens it (to tell which
+/// of them it can play), and when the effect is put on them, long before it renders them: each is prepared then, and is on
+/// the disk by the time the playhead gets there. Only what's of this effect is asked for
+pub fn instance_created(filter: &pr::GpuFilterData) {
+    keep_on_disk();
+    if super::GLOBAL_INST.get().is_none() { return; }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let suite = &filter.video_segment_suite;
+        // One is made for every piece that's rendered, too
+        static LAST: Mutex<Option<HashMap<u32, Instant>>> = Mutex::new(None);
+        let Ok(pr::PropertyData::UInt32(id)) = suite.node_property(filter.node_id(), pr::Property::Effect_RuntimeInstanceID) else { return };
+        {
+            let Ok(mut last) = LAST.lock() else { return };
+            let last = last.get_or_insert_default();
+            if last.get(&id).is_some_and(|x| x.elapsed().as_secs() < 5) { return; }
+            last.insert(id, Instant::now());
+        }
+        let t = Instant::now();
+        let Ok(p) = suite.video_segments_properties(filter.timeline_id()) else { return };
+        let size = ((p.bounds.right - p.bounds.left).max(0) as usize, (p.bounds.bottom - p.bounds.top).max(0) as usize);
+        let Ok(clip) = suite.acquire_operator_owner_node_id(filter.node_id()) else { return };
+        let mut found = Vec::new();
+        if size.0 >= 16 && size.1 >= 16 && let Some(mut finder) = Finder::new(filter, size) {
+            let ticks = pr::suites::Time::new().and_then(|x| x.ticks_per_second()).unwrap_or(254016000000) as f64;
+            let start = match suite.node_property(clip, pr::Property::Clip_TrackItemStartAsTicks) { Ok(pr::PropertyData::Int64(x)) => x, Ok(pr::PropertyData::Time(x)) => x, _ => 0 };
+            // In their order, after the ones the playhead is known to be near to
+            finder.look_at(&[filter.node_id()], clip, 0, 1e4 + (start as f64 / ticks).max(0.0), &mut found);
+        }
+        let _ = suite.release_video_node_id(clip);
+        perf_log(&format!("  {} instanta noua {id}: {} de pregatit, {:.1} ms", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |x| x.as_secs()), found.len(), t.elapsed().as_secs_f64() * 1000.0));
+        let cache = &super::global_inst().gyroflow.manager_cache;
+        for clip in found { preload::prepare(clip, cache); }
+    }));
+}
 pub fn after_render(filter: &pr::GpuFilterData, render_params: &pr::RenderParams) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| look(filter, render_params)));
 }
@@ -171,23 +205,27 @@ impl<'a> Finder<'a> {
         }
         for i in 0..self.suite.node_input_count(node).unwrap_or(0).min(64) {
             let Ok((offset, input)) = self.suite.acquire_input_node_id(node, i) else { continue };
-            if !effects.is_empty() && i == 0 {
-                let media = self.text(input, pr::Property::Media_InstanceString);
-                if !media.is_empty() {
-                    for op in &effects {
-                        match self.settings(*op, node, input, &media, time) {
-                            Settings::InUse => self.in_use = true,
-                            Settings::Unknown => found.push(Upcoming { media: media.clone(), spec: None, distance }),
-                            // One in use isn't kept in memory for it
-                            Settings::Known(spec) => found.push(Upcoming { media: media.clone(), spec: Some(*spec), distance: if self.settled { distance.max(preload::NEAR + 1.0) } else { distance } }),
-                        }
-                    }
-                }
-            }
             self.look_under(input, time + offset, distance, depth + 1, found);
             let _ = self.suite.release_video_node_id(input);
         }
+        self.look_at(&effects, node, time, distance, found);
         for op in effects { let _ = self.suite.release_video_node_id(op); }
+    }
+    /// The effects `effects` of the clip `clip`
+    fn look_at(&mut self, effects: &[i32], clip: i32, time: i64, distance: f64, found: &mut Vec<Upcoming>) {
+        if effects.is_empty() { return; }
+        let Ok((_, input)) = self.suite.acquire_input_node_id(clip, 0) else { return };
+        let media = self.text(input, pr::Property::Media_InstanceString);
+        for op in effects {
+            if media.is_empty() { break; }
+            match self.settings(*op, clip, input, &media, time) {
+                Settings::InUse => self.in_use = true,
+                Settings::Unknown => found.push(Upcoming { media: media.clone(), spec: None, distance }),
+                // One in use isn't kept in memory for it
+                Settings::Known(spec) => found.push(Upcoming { media: media.clone(), spec: Some(*spec), distance: if self.settled { distance.max(preload::NEAR + 1.0) } else { distance } }),
+            }
+        }
+        let _ = self.suite.release_video_node_id(input);
     }
     /// What the effect `op` of the clip `clip` will be set up with at its first render
     fn settings(&mut self, op: i32, clip: i32, media_node: i32, media: &str, time: i64) -> Settings {

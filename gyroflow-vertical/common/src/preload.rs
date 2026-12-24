@@ -72,6 +72,8 @@ struct Engine {
     workers: usize,
     /// One of the videos of `LARGE_FILE` is being prepared: the others wait, not the workers
     large: bool,
+    /// The videos being prepared now: another effect's settings on the same one wait until it's read
+    busy: Vec<String>,
     /// What was prepared already or is about to be: the video, with the settings
     known: HashSet<(String, u64)>,
     slots: HashMap<String, Arc<Slot>>,
@@ -109,18 +111,21 @@ pub fn prepare(clip: Upcoming, manager_cache: &Mutex<LruCache<String, Arc<Stabil
             loop {
                 let mut job = {
                     let mut e = engine().lock();
-                    let next = e.queue.iter().enumerate().filter(|x| !(x.1.large && e.large)).min_by(|a, b| a.1.distance.total_cmp(&b.1.distance)).map(|x| x.0);
+                    let next = e.queue.iter().enumerate().filter(|x| !(x.1.large && e.large) && !e.busy.contains(&x.1.media)).min_by(|a, b| a.1.distance.total_cmp(&b.1.distance)).map(|x| x.0);
                     match next {
-                        Some(i) => e.queue.swap_remove(i),
+                        Some(i) => { let job = e.queue.swap_remove(i); e.busy.push(job.media.clone()); job }
                         None => { e.workers -= 1; return; }
                     }
                 };
+                struct Busy(String);
+                impl Drop for Busy { fn drop(&mut self) { let mut e = engine().lock(); if let Some(i) = e.busy.iter().position(|x| *x == self.0) { e.busy.swap_remove(i); } } }
+                let _busy = Busy(job.media.clone());
                 let Some(path) = path_of(&mut job) else { continue };
                 if job.large {
                     // Maybe never used (an effect of the project, of another sequence): not that much for it
                     if job.spec.is_none() { continue; }
                     let mut e = engine().lock();
-                    if e.large { e.queue.push(job); continue; }
+                    if e.large { e.queue.push(job); drop(e); continue; }
                     e.large = true;
                 }
                 struct Large(bool);

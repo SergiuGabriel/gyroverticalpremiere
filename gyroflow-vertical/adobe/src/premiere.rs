@@ -4,7 +4,7 @@ use gyroflow_plugin_base::{ *, gyroflow_core::GyroflowCoreError };
 use super::{ parameters::*, sequence_data, upcoming, CrossThreadInstance, MediaChange, EffectKey };
 
 #[derive(Default)]
-struct PremiereGPU;
+pub struct PremiereGPU;
 
 impl pr::GpuFilter for PremiereGPU {
     fn global_init() { }
@@ -383,5 +383,3 @@ pub fn perf_log(line: &str) {
         let _ = writeln!(f, "{line}");
     }
 }
-
-pr::define_gpu_filter!(PremiereGPU);

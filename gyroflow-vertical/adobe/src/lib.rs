@@ -11,6 +11,7 @@ use ae::aegp::{ LayerFlags, LayerStream, TimeMode, PluginId, StreamValue };
 
 mod ui;
 mod premiere;
+mod gpu_filter_entry;
 mod upcoming;
 
 mod parameters;
