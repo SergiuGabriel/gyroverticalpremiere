@@ -315,22 +315,28 @@ impl GyroflowPluginBase {
         }
     }
 
+    /// afterwedd: the names of the project files in the folder `dir`. Listing a card's folder, with thousands of files on an
+    /// external drive, took longer than a frame, for each clip: it's listed again when the folder changes, or after a while
+    /// (some drives' folders don't tell)
+    fn projects_in(dir: &std::path::Path) -> Arc<Vec<String>> {
+        type Listed = (Option<std::time::SystemTime>, std::time::Instant, Arc<Vec<String>>);
+        static LISTED: std::sync::LazyLock<Mutex<LruCache<std::path::PathBuf, Listed>>> = std::sync::LazyLock::new(|| Mutex::new(LruCache::new(std::num::NonZeroUsize::new(64).unwrap())));
+        let modified = std::fs::metadata(dir).and_then(|x| x.modified()).ok();
+        if let Some((was, at, names)) = LISTED.lock().get(dir) {
+            if *was == modified && at.elapsed().as_secs() < 120 { return names.clone(); }
+        }
+        let names = Arc::new(std::fs::read_dir(dir).into_iter().flatten().flatten().map(|x| x.file_name().to_string_lossy().to_string()).filter(|x| x.ends_with(".gyroflow")).collect::<Vec<_>>());
+        LISTED.lock().put(dir.to_owned(), (modified, std::time::Instant::now(), names.clone()));
+        names
+    }
     pub fn get_project_path(file_path: &str) -> Option<String> {
         let mut project_path = std::path::Path::new(file_path).with_extension("gyroflow");
         if !project_path.exists() {
             // Find first project path that begins with the file name
             if let Some(parent) = project_path.parent() {
-                if let Ok(paths) = std::fs::read_dir(parent) {
-                    if let Some(fname) = project_path.with_extension("").file_name().map(|x| x.to_string_lossy().to_string()) {
-                        for path in paths {
-                            if let Ok(path) = path {
-                                let path_fname = path.file_name().to_string_lossy().to_string();
-                                if path_fname.starts_with(&fname) && path_fname.ends_with(".gyroflow") {
-                                    project_path = path.path();
-                                    break;
-                                }
-                            }
-                        }
+                if let Some(fname) = project_path.with_extension("").file_name().map(|x| x.to_string_lossy().to_string()) {
+                    if let Some(name) = Self::projects_in(parent).iter().find(|x| x.starts_with(&fname)) {
+                        project_path = parent.join(name);
                     }
                 }
             }
@@ -1013,25 +1019,20 @@ impl GyroflowPluginBaseInstance {
             // everything the smoothing and the zoom read, gives its result; anything else is computed as always
             let spec = preload::PENDING_SPEC.with(|c| c.borrow_mut().take());
             let t = std::time::Instant::now();
-            let how = if preload::speculating() {
-                // Ahead: with the checksums kept, to compare with
-                if !stab.recompute_blocking_checked() { stab.invalidate_smoothing(); stab.recompute_blocking(); }
-                ""
-            } else if let Some((spec, spec_keys)) = spec {
-                // The plugin's values (in the keyframes, with the host's rotation of the clip) the same as well: the core's
-                // checksums don't cover them
-                if self.keyframable_params.read().checksum() == spec_keys && stab.adopt_computed_from(&spec) {
-                    if stab.recompute_blocking_checked() { "rezultat calculat in avans folosit" }
-                    else { stab.invalidate_smoothing(); stab.recompute_blocking(); "calculat din nou (anulat)" }
-                } else {
-                    if !stab.recompute_blocking_checked() { stab.invalidate_smoothing(); stab.recompute_blocking(); }
-                    "calculat complet (setari diferite de cele calculate in avans)"
-                }
+            // The settings the core's checksums don't cover (in the keyframes, with the host's rotation of the clip)
+            let keys = self.keyframable_params.read().checksum();
+            let kept = format!("{} {:x}", keys.0, keys.1);
+            let from_spec = !preload::speculating() && spec.is_some_and(|(spec, spec_keys)| spec_keys == keys && stab.adopt_computed_from(&spec));
+            // ... or computed before, in this session or in another one, and kept on the disk
+            let from_disk = !from_spec && stab.adopt_kept(&kept);
+            let how = if (from_spec || from_disk) && stab.recompute_blocking_checked() {
+                if from_spec { "calculata din timp" } else { "citita de pe disc" }
             } else {
-                if !stab.recompute_blocking_checked() { stab.invalidate_smoothing(); stab.recompute_blocking(); }
-                "calculat complet"
+                if stab.recompute_blocking_checked() { stab.keep_computed(&kept); }
+                else { stab.invalidate_smoothing(); stab.recompute_blocking(); }
+                "calculata acum"
             };
-            if !how.is_empty() { preload::note(format!("stabilizare: {how}, {:.0} ms", t.elapsed().as_secs_f64() * 1000.0)); }
+            if !preload::speculating() { preload::note(format!("stabilizare {how}, {:.0} ms", t.elapsed().as_secs_f64() * 1000.0)); }
         } else {
             stab.invalidate_blocking_smoothing();
         }
@@ -1195,7 +1196,7 @@ impl GyroflowPluginBaseInstance {
                         stab.load_video_file(file.get_file(), filesize, &url, None, true)
                     })
                 };
-                preload::note(format!("incarcare video {:.0} ms", t_new.elapsed().as_secs_f64() * 1000.0));
+                if !preload::speculating() { preload::note(format!("incarcare video {:.0} ms", t_new.elapsed().as_secs_f64() * 1000.0)); }
                 match loaded {
                     Ok(md) => {
                         if out_size != (0, 0) {
@@ -1419,7 +1420,7 @@ impl GyroflowPluginBaseInstance {
 
             let t_conf = std::time::Instant::now();
             self.configure(params, &stab, out_size, true)?;
-            preload::note(format!("calcul stabilizare {:.0} ms (clip nou in total {:.0} ms)", t_conf.elapsed().as_secs_f64() * 1000.0, t_new.elapsed().as_secs_f64() * 1000.0));
+            if !preload::speculating() { preload::note(format!("calcul stabilizare {:.0} ms (clip nou in total {:.0} ms)", t_conf.elapsed().as_secs_f64() * 1000.0, t_new.elapsed().as_secs_f64() * 1000.0)); }
 
             let stab = Arc::new(stab);
             if !preload::speculating() && !path.ends_with(".gyroflow") { preload::computed().lock().put(path.clone(), (stab.clone(), self.keyframable_params.read().checksum())); }

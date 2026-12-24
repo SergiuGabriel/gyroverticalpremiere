@@ -25,6 +25,8 @@ pub mod gpu;
 pub mod util;
 pub mod stabilization_params;
 pub mod frame_times;
+pub mod clip_cache;
+pub use rayon;
 
 use std::sync::{ Arc, atomic::{ AtomicU64, AtomicBool, Ordering::SeqCst } };
 use std::collections::{ BTreeMap, BTreeSet, HashMap, HashSet };
@@ -384,7 +386,18 @@ impl StabilizationManager {
         };
 
         let timing = match frame_times {
-            FrameTimesFrom::LoadedFile => Some(Self::video_timing_of(stream, filesize)),
+            FrameTimesFrom::LoadedFile => {
+                // afterwedd: known from the last time the video was loaded (`clip_cache`)
+                let id = clip_cache::video_id(url, filesize);
+                Some(match id.as_deref().and_then(clip_cache::frame_times) {
+                    Some((frame_times, frame_rate)) => VideoTiming { frame_times, frame_rate },
+                    None => {
+                        let timing = Self::video_timing_of(stream, filesize);
+                        if let Some(id) = id { clip_cache::keep_frame_times(&id, &timing.frame_times, timing.frame_rate); }
+                        timing
+                    }
+                })
+            },
             FrameTimesFrom::Video(video_url) => Some(Self::read_video_timing(&video_url)),
             FrameTimesFrom::Caller => None,
         };
@@ -808,43 +821,92 @@ impl StabilizationManager {
         matches!(rx.recv_timeout(std::time::Duration::from_secs(300)), Ok(false))
     }
 
-    /// afterwedd: takes the smoothing and the zoom of `other`, the same video computed on another thread, when the
-    /// checksums `recompute_threaded` keeps for them (of the motion data, the smoothing and its settings, the horizon lock,
-    /// the keyframes, the lens and everything else they read) are the ones this stabilization has now. Then a
-    /// `recompute_blocking_checked` has nothing left to compute. False, and nothing taken, otherwise
-    pub fn adopt_computed_from(&self, other: &StabilizationManager) -> bool {
-        let (s_other, z_other) = (other.smoothing_checksum.load(SeqCst), other.zooming_checksum.load(SeqCst));
-        if s_other == 0 || z_other == 0 { return false; }
+    /// afterwedd: the checksums `recompute_threaded` keeps for the smoothing and for the zoom (of the motion data, the
+    /// smoothing and its settings, the horizon lock, the keyframes, the lens and everything else they read), as things stand
+    fn computed_keys(&self) -> (u64, u64) {
         self.refresh_optical_correction();
         let mut params = stabilization::ComputeParams::from_manager(self);
         Self::apply_focal_length_smoothing(&mut params, &self.params);
         params.calculate_camera_fovs();
         let gyro_checksum = self.gyro.read().get_checksum();
-        if gyro_checksum != other.gyro.read().get_checksum() { return false; }
         let s_key = self.smoothing.read().get_state_checksum(gyro_checksum, &params);
-        if s_key != s_other { return false; }
-        let z_key = zooming::get_checksum(&params, s_key);
-        if z_key != z_other { return false; }
-        {
-            let og = other.gyro.read();
-            let mut g = self.gyro.write();
-            if g.quaternions.len() != og.quaternions.len() || og.smoothed_quaternions.len() != og.quaternions.len() { return false; }
-            g.smoothed_quaternions = og.smoothed_quaternions.clone();
-            g.max_angles = og.max_angles;
-            g.smoothing_status = og.smoothing_status.clone();
+        (s_key, zooming::get_checksum(&params, s_key))
+    }
+
+    /// afterwedd: takes the smoothing and the zoom of `other`, the same video computed on another thread, when the
+    /// checksums kept for them (`computed_keys`) are the ones this stabilization has now. Then a `recompute_blocking_checked`
+    /// has nothing left to compute. False, and nothing taken, otherwise
+    pub fn adopt_computed_from(&self, other: &StabilizationManager) -> bool {
+        let (s_other, z_other) = (other.smoothing_checksum.load(SeqCst), other.zooming_checksum.load(SeqCst));
+        if s_other == 0 || z_other == 0 || self.gyro.read().get_checksum() != other.gyro.read().get_checksum() { return false; }
+        let keys = self.computed_keys();
+        if keys != (s_other, z_other) { return false; }
+        let computed = other.computed();
+        self.take_computed(keys, computed)
+    }
+    fn computed(&self) -> clip_cache::Computed {
+        let gyro = self.gyro.read();
+        let params = self.params.read();
+        clip_cache::Computed {
+            smoothed_quaternions: gyro.smoothed_quaternions.clone(),
+            max_angles:           gyro.max_angles,
+            smoothing_status:     gyro.smoothing_status.clone(),
+            fovs:                 params.fovs.clone(),
+            minimal_fovs:         params.minimal_fovs.clone(),
+            min_fov:              params.min_fov,
+            debug_points:         params.zooming_debug_points.clone(),
+            size:                 params.size,
+            output_size:          params.output_size,
+            frame_count:          params.frame_count,
         }
+    }
+    fn take_computed(&self, (s_key, z_key): (u64, u64), c: clip_cache::Computed) -> bool {
         {
-            let op = other.params.read();
+            let mut g = self.gyro.write();
             let mut p = self.params.write();
-            if p.size != op.size || p.output_size != op.output_size || p.frame_count != op.frame_count { return false; }
-            p.fovs = op.fovs.clone();
-            p.minimal_fovs = op.minimal_fovs.clone();
-            p.min_fov = op.min_fov;
-            p.zooming_debug_points = op.zooming_debug_points.clone();
+            if g.quaternions.len() != c.smoothed_quaternions.len() || p.size != c.size || p.output_size != c.output_size || p.frame_count != c.frame_count { return false; }
+            g.smoothed_quaternions = c.smoothed_quaternions;
+            g.max_angles           = c.max_angles;
+            g.smoothing_status     = c.smoothing_status;
+            p.fovs                 = c.fovs;
+            p.minimal_fovs         = c.minimal_fovs;
+            p.min_fov              = c.min_fov;
+            p.zooming_debug_points = c.debug_points;
         }
         self.smoothing_checksum.store(s_key, SeqCst);
         self.zooming_checksum.store(z_key, SeqCst);
         true
+    }
+
+    /// afterwedd: the name the clip's smoothing and zoom are kept on the disk under (`clip_cache`): the video, what it's
+    /// computed from by the checksums above, and `settings`, which the caller tells for what they don't see (the values that
+    /// come through a keyframe provider). `None` when the motion data isn't a kept file's
+    fn kept_name(&self, (s_key, z_key): (u64, u64), settings: &str) -> Option<String> {
+        if !clip_cache::is_enabled() { return None; }
+        let gyro = self.gyro.read();
+        if gyro.optical_correction.is_some() || gyro.quaternions.is_empty() { return None; }
+        let metadata = gyro_source::kept_metadata_key(&gyro.file_metadata.0)?;
+        Some(format!("{s_key:016x}|{z_key:016x}|{settings}|{metadata}"))
+    }
+    /// afterwedd: takes the smoothing and the zoom kept on the disk for this clip with these settings, as
+    /// `adopt_computed_from` takes another's. False when there's none
+    pub fn adopt_kept(&self, settings: &str) -> bool {
+        if !clip_cache::is_enabled() { return false; }
+        let keys = self.computed_keys();
+        let Some(name) = self.kept_name(keys, settings) else { return false };
+        let quaternions = self.gyro.read().quaternions.clone();
+        clip_cache::computed(&name, &quaternions).is_some_and(|c| self.take_computed(keys, c))
+    }
+    /// afterwedd: keeps the smoothing and the zoom, just computed, on the disk for the next time (in the background)
+    pub fn keep_computed(&self, settings: &str) {
+        let keys = (self.smoothing_checksum.load(SeqCst), self.zooming_checksum.load(SeqCst));
+        if keys.0 == 0 || keys.1 == 0 { return; }
+        let Some(name) = self.kept_name(keys, settings) else { return };
+        let quaternions = self.gyro.read().quaternions.clone();
+        let computed = self.computed();
+        // Computed again meanwhile: what's there may not be what the checksums were of
+        if keys != (self.smoothing_checksum.load(SeqCst), self.zooming_checksum.load(SeqCst)) || computed.smoothed_quaternions.len() != quaternions.len() { return; }
+        clip_cache::keep_computed(&name, &quaternions, computed);
     }
 
     pub fn recompute_threaded<F: Fn((u64, bool)) + Send + Sync + Clone + 'static>(&self, cb: F) -> u64 {
@@ -869,7 +931,7 @@ impl StabilizationManager {
         let zooming_checksum = self.zooming_checksum.clone();
 
         let stabilization = self.stabilization.clone();
-        THREAD_POOL.spawn(move || {
+        let compute = move || {
             // std::thread::sleep(std::time::Duration::from_millis(20));
             if prevent_recompute.load(SeqCst) { return cb((compute_id, true)); } // we're still loading, don't recompute
             if current_compute_id.load(SeqCst) != compute_id { return cb((compute_id, true)); }
@@ -1015,7 +1077,9 @@ impl StabilizationManager {
             stabilization.write().set_compute_params(params);
 
             cb((compute_id, false));
-        });
+        };
+        // afterwedd: in the background (`in_background`), with the threads there are for that
+        if is_in_background() { compute(); } else { THREAD_POOL.spawn(compute); }
         compute_id
     }
 
@@ -2927,7 +2991,14 @@ impl StabilizationManager {
 
     pub fn load_video_file<T: Read + Seek>(&self, stream: &mut T, filesize: u64, url: &str, mut metadata: Option<telemetry_parser::util::VideoMetadata>, is_plugin: bool) -> Result<telemetry_parser::util::VideoMetadata, GyroflowCoreError> {
         if metadata.is_none() {
-            metadata = Some(util::get_video_metadata(stream, filesize, url)?);
+            // afterwedd: known from the last time the video was loaded (`clip_cache`)
+            let id = clip_cache::video_id(url, filesize);
+            metadata = id.as_deref().and_then(clip_cache::video_metadata);
+            if metadata.is_none() {
+                let read = util::get_video_metadata(stream, filesize, url)?;
+                if let Some(id) = id { clip_cache::keep_video_metadata(&id, &read); }
+                metadata = Some(read);
+            }
         }
         let metadata = metadata.unwrap();
         log::info!("Loading video file: {metadata:?}");
@@ -3100,6 +3171,22 @@ impl StabilizationManager {
 
 pub fn timestamp_at_frame(frame: i32, fps: f64) -> f64 { frame as f64 * 1000.0 / fps }
 pub fn frame_at_timestamp(timestamp_ms: f64, fps: f64) -> i32 { (timestamp_ms * (fps / 1000.0)).round() as i32 }
+
+thread_local! { static IN_BACKGROUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+/// afterwedd: runs `f`, work nobody waits for, in the thread pool of the caller instead of the program's, its file reads and
+/// all: `threads` of them at most, that give way to the rest (`set_background_priority`)
+pub fn in_background<R>(threads: usize, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore { fn drop(&mut self) { IN_BACKGROUND.with(|x| x.set(self.0)); } }
+    let _restore = Restore(IN_BACKGROUND.with(|x| x.replace(true)));
+    telemetry_parser::parallel::with_threads(threads, set_background_priority, f)
+}
+pub fn is_in_background() -> bool { IN_BACKGROUND.with(|x| x.get()) }
+/// The current thread runs when the ones the user waits for don't need the processor
+pub fn set_background_priority() {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0); }
+}
 
 pub fn run_threaded<F>(cb: F) where F: FnOnce() + Send + 'static {
     THREAD_POOL.spawn(cb);

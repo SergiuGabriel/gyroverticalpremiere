@@ -174,7 +174,8 @@ impl MotionLookup {
 /// anymore is kept up to `UNUSED_BYTES` of it, the files used last: it used to be all of it for as long as the program ran,
 /// gigabytes in a project of hundreds of clips
 static METADATA_CACHE: parking_lot::Mutex<MetadataCache> = parking_lot::Mutex::new(MetadataCache { files: Vec::new() });
-struct MetadataCache { files: Vec<(String, Arc<FileMetadata>)> }
+/// By what it was read for, with the name it's kept on the disk under (`clip_cache`), `None` when it isn't
+struct MetadataCache { files: Vec<(String, Arc<FileMetadata>, Option<String>)> }
 impl MetadataCache {
     const UNUSED_BYTES: usize = 512 << 20;
     fn get(&mut self, key: &str) -> Option<Arc<FileMetadata>> {
@@ -185,9 +186,9 @@ impl MetadataCache {
         Some(md)
     }
     #[allow(dead_code)]
-    fn put(&mut self, key: String, md: Arc<FileMetadata>) {
+    fn put(&mut self, key: String, md: Arc<FileMetadata>, kept: Option<String>) {
         self.files.retain(|x| x.0 != key);
-        self.files.push((key, md));
+        self.files.push((key, md, kept));
         let mut unused = 0;
         for i in (0..self.files.len()).rev() {
             if Arc::strong_count(&self.files[i].1) > 1 { continue; }
@@ -197,10 +198,17 @@ impl MetadataCache {
     }
 }
 
+/// afterwedd: the name the metadata is kept on the disk under (`clip_cache`), when it's a file's as it was read, and not a
+/// changed copy of it
+pub(crate) fn kept_metadata_key(md: &Arc<FileMetadata>) -> Option<String> {
+    METADATA_CACHE.lock().files.iter().find(|x| Arc::ptr_eq(&x.1, md)).and_then(|x| x.2.clone())
+}
+
 /// afterwedd: the orientations integrated last, by what they were integrated from: the pieces of a clip cut on the timeline are
 /// an effect each, with the same motion data to integrate, and a clip's is integrated when it's loaded and again when its
 /// effect is set up. Shared (`Arc`s, never changed), and what nothing else uses anymore is kept up to `UNUSED_BYTES` of it
 static INTEGRATIONS: parking_lot::Mutex<Vec<(IntegratedFrom, Arc<Vec<TimeIMU>>, Arc<TimeQuat>)>> = parking_lot::Mutex::new(Vec::new());
+#[derive(Clone)]
 struct IntegratedFrom { file_metadata: std::sync::Weak<FileMetadata>, transforms: IMUTransforms, method: usize, duration_ms: u64 }
 impl PartialEq for IntegratedFrom {
     fn eq(&self, other: &Self) -> bool {
@@ -500,6 +508,14 @@ impl GyroSource {
         let frame_times = options.video_frame_times.as_ref().map(|t| t.checksum());
         let key = format!("{}{:?}{frame_times:?}{size:?}{fps}{filesize}", path.as_ref().display(), FileLoadOptions { video_frame_times: None, ..options.clone() });
         if let Some(md) = METADATA_CACHE.lock().get(&key) { return Ok(md); }
+        // afterwedd: read before, and kept on the disk
+        #[allow(unused_mut)]
+        let mut kept = crate::clip_cache::video_id(&path.as_ref().to_string_lossy(), filesize).filter(|_| options.video_url.is_none()).map(|id| format!("{id}|{key}"));
+        if let Some(md) = kept.as_deref().and_then(crate::clip_cache::metadata) {
+            let md = Arc::new(md);
+            METADATA_CACHE.lock().put(key, md.clone(), kept);
+            return Ok(md);
+        }
 
         let tpoptions = InputOptions {
             blackbox_gyro_only: true,
@@ -517,6 +533,7 @@ impl GyroSource {
         // afterwedd: read from several threads where the parser can (Sony), each with its reads at their places in the file
         let reader = telemetry_parser::parallel::reader().or_else(|| crate::filesystem::reader_at(&path.as_ref().to_string_lossy(), filesize));
         let started = std::time::Instant::now();
+        let cancel_flag2 = cancel_flag.clone();
         let mut input = telemetry_parser::parallel::with_reader(reader, || Input::from_stream_with_options(stream, filesize, &path, progress_cb, cancel_flag, tpoptions))?;
         log::info!("Metadata of {} read in {:?}", crate::filesystem::get_filename(&path.as_ref().to_string_lossy()), started.elapsed());
         // The motion data of another file than the video, which has no frames of the video's: its segments are the
@@ -1094,7 +1111,11 @@ impl GyroSource {
 
         let md = Arc::new(md);
         #[cfg(feature = "cache-gyro-metadata")]
-        METADATA_CACHE.lock().put(key, md.clone());
+        {
+            if md.trim_segments.is_some() || cancel_flag2.load(std::sync::atomic::Ordering::SeqCst) { kept = None; }
+            if let Some(name) = &kept { crate::clip_cache::keep_metadata(name, &md); }
+            METADATA_CACHE.lock().put(key, md.clone(), kept);
+        }
         // afterwedd: a long clip's tags are millions of small pieces of memory, freed while the rest goes on
         if input.samples.as_ref().is_some_and(|x| x.len() > 1000) { let _ = std::thread::Builder::new().spawn(move || drop(input)); }
 
@@ -1617,9 +1638,19 @@ impl GyroSource {
             self.raw_imu = Default::default();
         }
 
+        // afterwedd: integrated the last time the clip was used, and kept on the disk
+        let kept = from.as_ref().and_then(|_| kept_metadata_key(&self.file_metadata.0));
+        if let (Some(from), Some(quaternions)) = (&from, kept.as_deref().and_then(|key| crate::clip_cache::orientations(key, &self.imu_transforms, self.integration_method, self.duration_ms))) {
+            self.quaternions = Arc::new(quaternions);
+            from.clone().keep(self.raw_imu.clone(), self.quaternions.clone());
+            self.apply_optical_correction();
+            return;
+        }
+
         self.integrate();
         // What `integrate` made, without what the optical correction makes of it
         if let Some(from) = from && !self.optical_correction_applied && !self.motion_from_video {
+            if let Some(key) = kept { crate::clip_cache::keep_orientations(&key, &self.imu_transforms, self.integration_method, self.duration_ms, &self.quaternions); }
             from.keep(self.raw_imu.clone(), self.quaternions.clone());
         }
     }

@@ -51,9 +51,21 @@ pub fn with_reader<R>(reader: Option<Arc<dyn ReadAt>>, f: impl FnOnce() -> R) ->
 /// The reader of the `with_reader` this runs in
 pub fn reader() -> Option<Arc<dyn ReadAt>> { READER.with(|r| r.borrow().clone()) }
 
+thread_local! {
+    static LIMIT: std::cell::Cell<Option<(usize, fn())>> = const { std::cell::Cell::new(None) };
+}
+/// Runs `f`, in which the parsers use `threads` threads at most, each of them after a call of `start`
+pub fn with_threads<R>(threads: usize, start: fn(), f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<(usize, fn())>);
+    impl Drop for Restore { fn drop(&mut self) { LIMIT.with(|x| x.set(self.0)); } }
+    let _restore = Restore(LIMIT.with(|x| x.replace(Some((threads, start)))));
+    f()
+}
+
 /// How many threads read and parse at once: more than the cores there are for the parsing alone, as they wait for the
 /// drive most of the time, which serves several reads at once
 pub(crate) fn threads() -> usize {
+    if let Some((n, _)) = LIMIT.with(|x| x.get()) { return n.clamp(1, 16); }
     std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 16)
 }
 
@@ -62,8 +74,12 @@ pub(crate) fn threads() -> usize {
 pub(crate) fn run<T: Send>(count: usize, work: impl Fn(usize) -> Option<T> + Sync) -> Option<Vec<T>> {
     use std::sync::atomic::{ AtomicBool, AtomicUsize, Ordering };
     let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let start = LIMIT.with(|x| x.get()).map(|x| x.1);
+    let (next, failed) = (&next, &failed);
+    let work = &work;
     let results: Vec<Vec<(usize, T)>> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..threads().min(count)).map(|_| s.spawn(|| {
+        let handles: Vec<_> = (0..threads().min(count)).map(|_| s.spawn(move || {
+            if let Some(start) = start { start(); }
             let mut out = Vec::new();
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
