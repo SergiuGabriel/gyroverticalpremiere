@@ -33,6 +33,31 @@ fn notes() -> &'static Mutex<Vec<String>> {
     static N: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     N.get_or_init(|| Mutex::new(Vec::new()))
 }
+/// Whether there's a timing log: only then is it told why a clip prepared ahead was computed again
+static EXPLAINING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn explain_misses() { EXPLAINING.store(true, std::sync::atomic::Ordering::Relaxed); }
+pub fn explaining() -> bool { EXPLAINING.load(std::sync::atomic::Ordering::Relaxed) }
+/// Keeps what a clip was computed with ahead, and notes what's different of it when the render computed it `again`
+pub fn explain(stab: &StabilizationManager, keyframes: &crate::KeyframableParams, again: bool) {
+    static AHEAD: Mutex<Vec<(String, Vec<(&'static str, String)>)>> = Mutex::new(Vec::new());
+    if !speculating() && !again { return; }
+    let mut is = stab.describe_keys();
+    is.push(("reglaje", keyframes.describe()));
+    let file = is.iter().find(|x| x.0 == "fisier").map(|x| x.1.clone()).unwrap_or_default();
+    let mut ahead = AHEAD.lock();
+    if speculating() {
+        if ahead.len() >= 256 { ahead.remove(0); }
+        ahead.push((file, is));
+        return;
+    }
+    let mut any = false;
+    for (i, (_, was)) in ahead.iter().filter(|x| x.0 == file).enumerate().take(8) {
+        any = true;
+        let other = is.iter().zip(was).filter(|(a, b)| a != b).map(|(a, b)| format!("{}: {} -> {}", a.0, b.1, a.1)).collect::<Vec<_>>().join(" | ");
+        note(format!("pregatirea {i} difera: {}", if other.is_empty() { "nimic" } else { &other }));
+    }
+    if !any { note("nu fusese pregatit".into()); }
+}
 /// Timing notes for the plugin's timing log (drained by it)
 pub fn note(s: String) { let mut n = notes().lock(); if n.len() < 200 { n.push(s); } }
 pub fn take_notes() -> Vec<String> { std::mem::take(&mut *notes().lock()) }

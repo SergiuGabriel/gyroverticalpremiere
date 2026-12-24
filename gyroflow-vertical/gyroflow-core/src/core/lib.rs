@@ -833,6 +833,39 @@ impl StabilizationManager {
         (s_key, zooming::get_checksum(&params, s_key))
     }
 
+    /// afterwedd: what the checksums are of, a piece at a time, to tell which one is different (for the timing notes)
+    pub fn describe_keys(&self) -> Vec<(&'static str, String)> {
+        let (s_key, z_key) = self.computed_keys();
+        let mut p = stabilization::ComputeParams::from_manager(self);
+        Self::apply_focal_length_smoothing(&mut p, &self.params);
+        p.calculate_camera_fovs();
+        let gyro = self.gyro.read();
+        let smoothing = self.smoothing.read();
+        let hash = |values: &mut dyn Iterator<Item = u64>| { use std::hash::Hasher; let mut h = std::collections::hash_map::DefaultHasher::new(); for x in values { h.write_u64(x); } format!("{:x}", h.finish()) };
+        let metadata = gyro.file_metadata.read();
+        vec![
+            ("miscare", format!("{:x}", gyro.get_checksum())),
+            ("fisier", gyro.file_url.clone()),
+            ("durata", format!("{:?}", gyro.duration_ms)),
+            ("citiri", format!("{}/{}/{}/{}/{}/{}", gyro.raw_imu(&metadata).len(), metadata.raw_imu.len(), gyro.quaternions.len(), metadata.quaternions.len(), metadata.lens_positions.len(), metadata.lens_params.len())),
+            ("metoda", format!("{} {}", gyro.integration_method, gyro.use_gravity_vectors)),
+            ("imu", format!("{:?} {:?} {} {}", gyro.imu_transforms.imu_orientation, gyro.imu_transforms.gyro_bias, gyro.imu_transforms.imu_lpf, gyro.imu_transforms.imu_mf)),
+            ("optica", format!("{} {}", gyro.optical_correction.is_some(), gyro.optical_correction_applied)),
+            ("decalaje", format!("{:?}", gyro.get_offsets().iter().take(3).collect::<Vec<_>>())),
+            ("netezire", format!("{s_key:x} {:x} {:x} {:x}", smoothing.current().get_checksum(), smoothing.current().get_compute_checksum(&p), smoothing.horizon_lock.get_checksum())),
+            ("campuri", format!("{} {}", p.camera_diagonal_fovs.len(), hash(&mut p.camera_diagonal_fovs.iter().map(|x| x.to_bits())))),
+            ("cadre", format!("{:?} {:?} {:?}", p.frame_times.as_ref().map(|x| x.checksum()), p.scaled_fps, p.frame_count)),
+            ("zoom", format!("{z_key:x}")),
+            ("obiectiv", format!("{:x} {} {}", p.lens.get_checksum(), p.lens_correction_amount, p.output_projection)),
+            ("marime", format!("{}x{} {}x{} {}", p.width, p.height, p.output_width, p.output_height, p.video_rotation)),
+            ("obturator", format!("{:?} {}", p.frame_readout_time, p.frame_readout_direction as i32)),
+            ("taieturi", format!("{:?}", p.trim_ranges)),
+            ("viteza", format!("{:?} {} {}", p.video_speed, p.video_speed_affects_zooming, p.video_speed_affects_zooming_limit)),
+            ("reglaje zoom", format!("{:?} {} {:?} {:?} {:?} {} {} {} {}", p.adaptive_zoom_window, p.adaptive_zoom_method, p.adaptive_zoom_center_offset, p.additional_translation, p.max_zoom, p.max_zoom_iterations, p.fixed_zoom, p.zoom_limit_whole_clip, p.fov_algorithm_margin)),
+            ("focala", format!("{} {:?} {} {} {}", p.focal_length_smoothing_enabled, p.focal_length_max_zoom_rate, p.lens_metadata_delay_frames, p.lens_breathing_enabled, hash(&mut p.focal_lengths.iter().chain(p.smoothed_focal_lengths.iter()).map(|x| x.unwrap_or_default().to_bits())))),
+        ]
+    }
+
     /// afterwedd: takes the smoothing and the zoom of `other`, the same video computed on another thread, when the
     /// checksums kept for them (`computed_keys`) are the ones this stabilization has now. Then a `recompute_blocking_checked`
     /// has nothing left to compute. False, and nothing taken, otherwise

@@ -570,6 +570,11 @@ pub struct KeyframableParams {
     pub cached_keyframes: KeyframeManager
 }
 impl KeyframableParams {
+    /// Their values, for the timing notes
+    pub(crate) fn describe(&self) -> String {
+        let types = GyroflowPluginBaseInstance::KEYFRAMABLE_PARAMS.map(|x| x.0);
+        format!("{} {}", self.use_gyroflows_keyframes, types.iter().map(|x| format!("{x:?}={:?}/{}", self.cached_keyframes.value_at_video_timestamp(x, 0.0), self.cached_keyframes.get_keyframes(x).map_or(0, |x| x.len()))).collect::<Vec<_>>().join(" "))
+    }
     /// What a stabilization reads of them, to tell whether instances agree on it
     fn checksum(&self) -> (bool, u64) {
         let types = GyroflowPluginBaseInstance::KEYFRAMABLE_PARAMS.map(|x| x.0);
@@ -1033,6 +1038,7 @@ impl GyroflowPluginBaseInstance {
                 "calculata acum"
             };
             if !preload::speculating() { preload::note(format!("stabilizare {how}, {:.0} ms", t.elapsed().as_secs_f64() * 1000.0)); }
+            if preload::explaining() { preload::explain(stab, &self.keyframable_params.read(), how == "calculata acum"); }
         } else {
             stab.invalidate_blocking_smoothing();
         }

@@ -372,7 +372,7 @@ pub fn perf_log(line: &str) {
     static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     let Some(dir) = DIR.get_or_init(|| {
         let d = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads/GyroflowPerf");
-        d.is_dir().then_some(d)
+        d.is_dir().then(|| { gyroflow_plugin_base::preload::explain_misses(); d })
     }) else { return; };
     let n = COUNT.fetch_add(1, Ordering::Relaxed);
     let notes = gyroflow_plugin_base::preload::take_notes();
