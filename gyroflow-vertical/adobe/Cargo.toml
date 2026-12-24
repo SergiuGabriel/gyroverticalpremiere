@@ -34,6 +34,7 @@ telemetry-parser = { path = "../telemetry-parser" }
 [build-dependencies]
 #pipl = { path = "../../after-effects/pipl" }
 pipl = "0.1"
+cc = "1"
 
 #[profile.release]
 #debug = true

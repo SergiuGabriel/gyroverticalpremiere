@@ -13,6 +13,7 @@ mod ui;
 mod premiere;
 mod gpu_filter_entry;
 mod upcoming;
+mod updates;
 
 mod parameters;
 use parameters::*;
@@ -720,6 +721,9 @@ impl AdobePluginGlobal for Plugin {
             options: vec!["Auto (read Motion rotation)", "Off", "-90°", "+90°", "180°"],
             default: "Auto (read Motion rotation)",
         }, None);
+        if let Some(label) = updates::label() {
+            params.add_with_flags(Params::CheckUpdates, "Update", ae::ButtonDef::setup(|f| { f.set_label(label); }), ae::ParamFlag::SUPERVISE | ae::ParamFlag::CANNOT_TIME_VARY, ae::ParamUIFlags::empty())?;
+        }
 
         // Save in global memory for use in Premiere GPU Filter entry
         param_index_for_type(Params::Fov, Some((*params.map).clone()));
@@ -742,6 +746,7 @@ impl AdobePluginGlobal for Plugin {
                 out_data.set_return_msg(concat!("Gyroflow, v", env!("CARGO_PKG_VERSION"), "\nCopyright 2024 AdrianEddy\rGyroflow plugin."));
             }
             ae::Command::GlobalSetup => {
+                updates::start();
                 upcoming::keep_on_disk();
                 gyroflow_core::gpu::initialize_contexts();
 
@@ -1000,6 +1005,14 @@ impl AdobePluginInstance for CrossThreadInstance {
 
     fn handle_command(&mut self, plugin: &mut PluginState, cmd: ae::Command) -> Result<(), ae::Error> {
         // log::info!("sequence command: {:?}, thread: {:?}, ptr: {:?}", cmd, std::thread::current().id(), self as *const _);
+
+        // Not about the clip, so neither the instance nor what it rendered changes
+        if let ae::Command::UserChangedParam { param_index } = &cmd {
+            if plugin.params.type_at(*param_index) == Params::CheckUpdates {
+                updates::click();
+                return Ok(());
+            }
+        }
 
         let restored = effect_instances::take_restored(self.id).filter(|_| matches!(cmd, ae::Command::SequenceResetup));
         let (in_flags, sequence_data) = unsafe { ((*plugin.in_data.as_ptr()).in_flags, (*plugin.in_data.as_ptr()).sequence_data) };

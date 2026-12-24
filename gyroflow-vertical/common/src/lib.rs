@@ -68,6 +68,7 @@ pub enum Params {
     FusionStartFrame,
     SaveDefault,
     SequenceRotation,
+    CheckUpdates,
 }
 
 thread_local! {

@@ -1339,6 +1339,7 @@ version = "3.0.0"
 dependencies = [
  "after-effects",
  "bincode",
+ "cc",
  "gyroflow-plugin-base",
  "log",
  "log-panics",

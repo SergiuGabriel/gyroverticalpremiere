@@ -23,6 +23,14 @@ fn main() {
         unsafe { std::env::set_var("CARGO_PKG_VERSION", version) };
     }
 
+    if target_os == "macos" {
+        // afterwedd: see `src/updates.rs`
+        println!("cargo:rerun-if-changed=updates");
+        cc::Build::new().file("updates/upd.c").std("c11").compile("upd");
+        println!("cargo:rustc-link-lib=framework=CoreFoundation");
+        println!("cargo:rustc-link-lib=framework=Security");
+    }
+
     let code = match target_os.as_str() {
         "windows" => vec![Property::CodeWin64X86("EffectMain")],
         "macos"   => vec![Property::CodeMacIntel64("EffectMain"), Property::CodeMacARM64("EffectMain")],
