@@ -65,11 +65,13 @@ pub struct Upcoming {
 /// The clips the playhead is this near to are kept in memory, in seconds
 pub const NEAR: f64 = 30.0;
 
-struct Job { media: String, spec: Option<SpecInput>, settings: u64, distance: f64, lens_db: Option<Arc<StabilizationManager>> }
+struct Job { media: String, spec: Option<SpecInput>, settings: u64, distance: f64, lens_db: Option<Arc<StabilizationManager>>, large: bool }
 #[derive(Default)]
 struct Engine {
     queue: Vec<Job>,
     workers: usize,
+    /// One of the videos of `LARGE_FILE` is being prepared: the others wait, not the workers
+    large: bool,
     /// What was prepared already or is about to be: the video, with the settings
     known: HashSet<(String, u64)>,
     slots: HashMap<String, Arc<Slot>>,
@@ -97,7 +99,7 @@ pub fn prepare(clip: Upcoming, manager_cache: &Mutex<LruCache<String, Arc<Stabil
         if !near || e.slots.contains_key(&project) || clip.spec.is_none() { return; }
     }
     e.known.insert((clip.media.clone(), settings));
-    e.queue.push(Job { media: clip.media, spec: clip.spec, settings, distance: clip.distance, lens_db });
+    e.queue.push(Job { media: clip.media, spec: clip.spec, settings, distance: clip.distance, lens_db, large: false });
     if e.workers < WORKERS {
         e.workers += 1;
         let started = std::thread::Builder::new().name("gyroflow-preload".into()).spawn(|| {
@@ -105,17 +107,28 @@ pub fn prepare(clip: Upcoming, manager_cache: &Mutex<LruCache<String, Arc<Stabil
             // Its own threads: a job waiting for its pieces never runs a piece of the other worker's in between
             let pool = gyroflow_core::rayon::ThreadPoolBuilder::new().num_threads(THREADS).start_handler(|_| gyroflow_core::set_background_priority()).build();
             loop {
-                let job = {
+                let mut job = {
                     let mut e = engine().lock();
-                    let next = e.queue.iter().enumerate().min_by(|a, b| a.1.distance.total_cmp(&b.1.distance)).map(|x| x.0);
+                    let next = e.queue.iter().enumerate().filter(|x| !(x.1.large && e.large)).min_by(|a, b| a.1.distance.total_cmp(&b.1.distance)).map(|x| x.0);
                     match next {
                         Some(i) => e.queue.swap_remove(i),
                         None => { e.workers -= 1; return; }
                     }
                 };
+                let Some(path) = path_of(&mut job) else { continue };
+                if job.large {
+                    // Maybe never used (an effect of the project, of another sequence): not that much for it
+                    if job.spec.is_none() { continue; }
+                    let mut e = engine().lock();
+                    if e.large { e.queue.push(job); continue; }
+                    e.large = true;
+                }
+                struct Large(bool);
+                impl Drop for Large { fn drop(&mut self) { if self.0 { engine().lock().large = false; } } }
+                let _large = Large(job.large);
                 let run = std::panic::AssertUnwindSafe(|| match &pool {
-                    Ok(pool) => pool.install(|| run(job)),
-                    Err(_) => run(job)
+                    Ok(pool) => pool.install(|| run(job, path)),
+                    Err(_) => run(job, path)
                 });
                 if std::panic::catch_unwind(run).is_err() { log::error!("Failed to prepare a clip"); }
             }
@@ -134,12 +147,15 @@ impl Drop for Failed<'_> {
     }
 }
 
-fn run(job: Job) {
-    static LARGE: Mutex<()> = Mutex::new(());
-    let Job { media, spec, distance, lens_db, .. } = job;
-    let path = spec.as_ref().map(|x| x.project_path()).filter(|x| !x.is_empty()).unwrap_or_else(|| crate::GyroflowPluginBase::get_project_path(&media).unwrap_or(media));
-    if path.ends_with(".gyroflow") { return; }
-    let _large = (std::fs::metadata(&path).map_or(0, |x| x.len()) > LARGE_FILE).then(|| LARGE.lock());
+/// The video the effect loads, and how large it is. `None` for a project
+fn path_of(job: &mut Job) -> Option<String> {
+    let path = job.spec.as_ref().map(|x| x.project_path()).filter(|x| !x.is_empty()).unwrap_or_else(|| crate::GyroflowPluginBase::get_project_path(&job.media).unwrap_or_else(|| job.media.clone()));
+    job.large = std::fs::metadata(&path).map_or(0, |x| x.len()) > LARGE_FILE;
+    (!path.ends_with(".gyroflow")).then_some(path)
+}
+
+fn run(job: Job, path: String) {
+    let Job { spec, distance, lens_db, .. } = job;
     let slot = {
         let mut e = engine().lock();
         if e.slots.contains_key(&path) { None } else {
@@ -179,7 +195,7 @@ fn run(job: Job) {
             match r {
                 Ok(Ok(m)) => {
                     speculative = Some((m, spec.inst.keyframable_params.read().checksum()));
-                    note(format!("in fundal: {name} calculat in {:.0} ms, la {distance:.0} s de cursor", t1.elapsed().as_secs_f64() * 1000.0));
+                    note(format!("in fundal: {name} calculat in {:.0} ms, la {distance:.0} s de cursor{}", t1.elapsed().as_secs_f64() * 1000.0, if gyroflow_core::clip_cache::no_room() { ", DISCUL E PLIN: nu s-a pastrat" } else { "" }));
                 }
                 _ => note(format!("in fundal: {name}, calcul esuat")),
             }

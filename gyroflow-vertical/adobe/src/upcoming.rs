@@ -1,20 +1,19 @@
 //! afterwedd: the clips of the sequence with the effect, found on the timeline and prepared in the background with their own
 //! settings (`gyroflow_plugin_base::preload`), so playback doesn't stop at the first frame of each. Also the ones the playhead
-//! is far from, and when it's on a clip without the effect: the sequence is looked through a little at every frame that's
-//! rendered, and when the host makes an instance, the nearest clips first.
+//! is far from, and the ones after a stretch without the effect: the sequence is looked through a little at every frame that's
+//! rendered, the nearest clips first.
 
 use premiere as pr;
 use gyroflow_plugin_base::*;
 use gyroflow_plugin_base::preload::{ self, SpecInput, Upcoming };
-use super::{ parameters::*, premiere::{ motion_rotation, perf_log }, sequence_data, CrossThreadInstance, EffectKey, StoredParams };
+use super::{ parameters::*, premiere::motion_rotation, sequence_data, CrossThreadInstance, EffectKey, StoredParams };
 use std::collections::{ HashMap, HashSet };
 use std::sync::{ Arc, Mutex };
 use std::time::{ Duration, Instant };
 use parking_lot::RwLock;
 
-/// How much of a frame's time goes into looking for the clips, and of the time an instance takes to be made
+/// How much of a frame's time goes into looking for the clips
 const PER_FRAME: Duration = Duration::from_micros(700);
-const PER_INSTANCE: Duration = Duration::from_millis(4);
 /// How long nothing changes on a clip until it's taken for done
 const SETTLED: Duration = Duration::from_secs(20);
 
@@ -41,8 +40,7 @@ pub fn sequence_size(filter: &pr::GpuFilterData, render_params: &pr::RenderParam
 /// known where on the timeline it is, or whether it's in the sequence that's open
 pub fn restored(stored: &StoredParams) {
     if !unsafe { super::IS_PREMIERE } || stored.media_file_path.is_empty() { return; }
-    let large = std::fs::metadata(&stored.media_file_path).map_or(true, |x| x.len() > 3 << 30);
-    if large || stored.pending_params_str.get(&Params::ProjectPath).is_some_and(|x| x.ends_with(".gyroflow")) { return; }
+    if stored.pending_params_str.get(&Params::ProjectPath).is_some_and(|x| x.ends_with(".gyroflow")) { return; }
     preload::prepare(Upcoming { media: stored.media_file_path.clone(), spec: None, distance: 1e9 }, &super::global_inst().gyroflow.manager_cache);
 }
 
@@ -58,30 +56,16 @@ struct Timeline {
     in_use: HashMap<Segment, Instant>,
     /// The timeline as it was when they were listed, and when and where the playhead was
     listed: Option<(Segment, Instant, i64)>,
-    size: (usize, usize),
 }
 static TIMELINES: Mutex<Option<HashMap<i32, Timeline>>> = Mutex::new(None);
 
-/// The host made an instance, for a clip it'll render or for one it has open
-pub fn instance_created(filter: &pr::GpuFilterData) {
-    keep_on_disk();
-    if super::GLOBAL_INST.get().is_none() { return; }
-    let t = Instant::now();
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let suite = &filter.video_segment_suite;
-        let Ok(clip) = suite.acquire_operator_owner_node_id(filter.node_id()) else { return };
-        let start = match suite.node_property(clip, pr::Property::Clip_TrackItemStartAsTicks) { Ok(pr::PropertyData::Int64(x)) => x, Ok(pr::PropertyData::Time(x)) => x, _ => 0 };
-        let _ = suite.release_video_node_id(clip);
-        look(filter, start, None, PER_INSTANCE);
-    }));
-    perf_log(&format!("  instanta noua (nod {}), {:.1} ms", filter.node_id(), t.elapsed().as_secs_f64() * 1000.0));
-}
 pub fn after_render(filter: &pr::GpuFilterData, render_params: &pr::RenderParams) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| look(filter, render_params.sequence_time(), Some(render_params), PER_FRAME)));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| look(filter, render_params)));
 }
 
-/// Looks at the next clips of the timeline, for as long as `time`
-fn look(filter: &pr::GpuFilterData, now: i64, render_params: Option<&pr::RenderParams>, time: Duration) {
+/// Looks at the next clips of the timeline, for as long as `PER_FRAME`
+fn look(filter: &pr::GpuFilterData, render_params: &pr::RenderParams) {
+    let now = render_params.sequence_time();
     let Ok(mut all) = TIMELINES.try_lock() else { return }; // another thread does
     let all = all.get_or_insert_default();
     if all.len() > 32 { all.clear(); }
@@ -91,13 +75,11 @@ fn look(filter: &pr::GpuFilterData, now: i64, render_params: Option<&pr::RenderP
     let ticks = *TICKS.get_or_init(|| pr::suites::Time::new().and_then(|x| x.ticks_per_second()).unwrap_or(254016000000) as f64);
     let moved = timeline.listed.is_none_or(|(_, _, was)| ((now - was) as f64 / ticks).abs() > 4.0);
     let wait = if moved { 300 } else { 3000 };
+    // Went somewhere else: what's near there first
+    if timeline.listed.is_some_and(|(_, _, was)| ((now - was) as f64 / ticks).abs() > 15.0) { timeline.left.clear(); }
     if timeline.left.is_empty() && timeline.listed.is_some_and(|(_, at, _)| at.elapsed().as_millis() < wait) { return; }
     let suite = &filter.video_segment_suite;
-    if let Some(p) = render_params { timeline.size = sequence_size(filter, p); }
-    else if timeline.size == (0, 0) {
-        let Ok(p) = suite.video_segments_properties(filter.timeline_id()) else { return };
-        timeline.size = ((p.bounds.right - p.bounds.left).max(0) as usize, (p.bounds.bottom - p.bounds.top).max(0) as usize);
-    }
+    let size = sequence_size(filter, render_params);
     let Ok(segments) = suite.acquire_video_segments_id(filter.timeline_id()) else { return };
     if timeline.left.is_empty() {
         let hash = suite.hash(segments).map(|x| x.mGUID).unwrap_or([0; 37]);
@@ -122,7 +104,7 @@ fn look(filter: &pr::GpuFilterData, now: i64, render_params: Option<&pr::RenderP
         if !timeline.left.is_empty() { preload::note(format!("secventa {}: {} bucati de verificat, {:.1} ms", filter.timeline_id(), timeline.left.len(), started.elapsed().as_secs_f64() * 1000.0)); }
     }
     let mut found = Vec::new();
-    if let Some(mut finder) = Finder::new(filter, timeline.size) {
+    if let Some(mut finder) = Finder::new(filter, size) {
         // One at least, however long the listing took
         while let Some((distance, offset, mut id)) = timeline.left.pop() {
             finder.in_use = false;
@@ -134,7 +116,7 @@ fn look(filter: &pr::GpuFilterData, now: i64, render_params: Option<&pr::RenderP
             if timeline.seen.len() > 50_000 { timeline.seen.clear(); }
             if finder.in_use && !finder.settled && !timeline.seen.contains(&id.mGUID) { timeline.in_use.insert(id.mGUID, Instant::now()); }
             timeline.seen.insert(id.mGUID);
-            if started.elapsed() > time { break; }
+            if started.elapsed() > PER_FRAME { break; }
         }
     }
     let _ = suite.release_video_segments_id(segments);

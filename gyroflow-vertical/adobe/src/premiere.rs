@@ -4,7 +4,7 @@ use gyroflow_plugin_base::{ *, gyroflow_core::GyroflowCoreError };
 use super::{ parameters::*, sequence_data, upcoming, CrossThreadInstance, MediaChange, EffectKey };
 
 #[derive(Default)]
-pub struct PremiereGPU;
+struct PremiereGPU;
 
 impl pr::GpuFilter for PremiereGPU {
     fn global_init() { }
@@ -182,6 +182,9 @@ impl pr::GpuFilter for PremiereGPU {
                                 frame += 1;
                                 if frame > 5_000_000 { break; }
                             }
+                            // afterwedd: at its own speed all through (the last one is of what's left of the clip there): not
+                            // keyframed, and the same for the stabilization as every other clip at that speed
+                            if speed_per_frame.iter().rev().skip(1).all(|x| (x - 100.0).abs() < 0.001) { speed_per_frame.clear(); }
                             let mut stored = inst.stored.write();
                             stored.speed_per_frame = speed_per_frame;
                             stored.speed_checksum = hash;
@@ -380,3 +383,5 @@ pub fn perf_log(line: &str) {
         let _ = writeln!(f, "{line}");
     }
 }
+
+pr::define_gpu_filter!(PremiereGPU);

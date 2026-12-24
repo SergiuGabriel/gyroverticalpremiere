@@ -34,6 +34,9 @@ struct Store {
     used: AtomicU64,
     writer: mpsc::SyncSender<Box<dyn FnOnce(&Store) + Send>>,
 }
+static NO_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the last clip couldn't be kept, as the disk is almost full
+pub fn no_room() -> bool { NO_ROOM.load(Relaxed) }
 static STORE: RwLock<Option<Arc<Store>>> = RwLock::new(None);
 
 /// Keeps what's computed in `dir` from now on, up to `limit` bytes of it. `build` is the program's build: what another one
@@ -103,7 +106,9 @@ impl Store {
     }
     fn write(&self, key: &str, payload: &[u8]) {
         let key_bytes = format!("{}\0{key}", self.build).into_bytes();
-        if payload.len() as u64 > self.limit / 2 || !self.has_room(payload.len() as u64) { return; }
+        if payload.len() as u64 > self.limit / 2 { return; }
+        if !self.has_room(payload.len() as u64) { log::warn!("No room on the disk to keep the clip"); NO_ROOM.store(true, Relaxed); return; }
+        NO_ROOM.store(false, Relaxed);
         let path = self.path(key);
         // Put in its place whole: another program using the same folder never sees a part of it
         let temporary = path.with_extension(format!("{}.part", std::process::id()));
@@ -126,7 +131,7 @@ impl Store {
         }
         if self.used.fetch_add(payload.len() as u64, Relaxed) + payload.len() as u64 > self.limit { self.tidy(); }
     }
-    /// The disk isn't filled: at least 5 GB of it stay free, and a tenth of what's free is the most that's taken
+    /// The disk isn't filled: at least 3 GB of it stay free
     fn has_room(&self, _bytes: u64) -> bool {
         #[cfg(unix)]
         {
@@ -134,7 +139,7 @@ impl Store {
             if let Ok(dir) = std::ffi::CString::new(self.dir.as_os_str().as_bytes()) {
                 let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
                 if unsafe { libc::statvfs(dir.as_ptr(), &mut s) } == 0 {
-                    return s.f_bavail as u64 * s.f_frsize as u64 > (5 << 30) + _bytes;
+                    return s.f_bavail as u64 * s.f_frsize as u64 > (3 << 30) + _bytes;
                 }
             }
         }
