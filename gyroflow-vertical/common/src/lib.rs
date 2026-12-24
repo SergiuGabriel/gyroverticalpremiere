@@ -323,7 +323,7 @@ impl GyroflowPluginBase {
         static LISTED: std::sync::LazyLock<Mutex<LruCache<std::path::PathBuf, Listed>>> = std::sync::LazyLock::new(|| Mutex::new(LruCache::new(std::num::NonZeroUsize::new(64).unwrap())));
         let modified = std::fs::metadata(dir).and_then(|x| x.modified()).ok();
         if let Some((was, at, names)) = LISTED.lock().get(dir) {
-            if *was == modified && at.elapsed().as_secs() < 120 { return names.clone(); }
+            if *was == modified && at.elapsed().as_secs() < 1800 { return names.clone(); }
         }
         let names = Arc::new(std::fs::read_dir(dir).into_iter().flatten().flatten().map(|x| x.file_name().to_string_lossy().to_string()).filter(|x| x.ends_with(".gyroflow")).collect::<Vec<_>>());
         LISTED.lock().put(dir.to_owned(), (modified, std::time::Instant::now(), names.clone()));
