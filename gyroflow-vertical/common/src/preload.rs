@@ -367,10 +367,12 @@ pub struct SnapshotParams {
     i32s: HashMap<Params, i32>,
     keyframed: Vec<Params>,
     host_rotation: f64,
+    /// The clip's speed per frame, the `VideoSpeed` keyframes (`GyroflowPluginParams::speed_per_frame`)
+    pub speed: Arc<Vec<f64>>,
 }
 impl SnapshotParams {
     pub fn capture(p: &dyn GyroflowPluginParams) -> Self {
-        let mut s = Self { host_rotation: p.host_rotation(), ..Default::default() };
+        let mut s = Self { host_rotation: p.host_rotation(), speed: Arc::new(p.speed_per_frame()), ..Default::default() };
         for &param in ALL_PARAMS {
             if let Ok(v) = p.get_f64(param)    { s.f64s.insert(param, v); }
             if let Ok(v) = p.get_bool(param)   { s.bools.insert(param, v); }
@@ -388,7 +390,13 @@ impl GyroflowPluginParams for SnapshotParams {
     fn set_hint(&mut self, _: Params, _: &str) -> PluginResult<()> { Ok(()) }
     fn set_f64(&mut self, p: Params, v: f64) -> PluginResult<()> { self.f64s.insert(p, v); Ok(()) }
     fn get_f64(&self, p: Params) -> PluginResult<f64> { self.f64s.get(&p).copied().ok_or_else(|| format!("{p:?} not captured").into()) }
-    fn get_f64_at_time(&self, p: Params, _: TimeType) -> PluginResult<f64> { self.get_f64(p) }
+    fn get_f64_at_time(&self, p: Params, time: TimeType) -> PluginResult<f64> {
+        if p == Params::VideoSpeed && let Some(last) = self.speed.last() {
+            let frame = match time { TimeType::Frame(x) | TimeType::FrameOrMicrosecond((Some(x), _)) => x as usize, _ => return Err("No frame to tell the speed at".into()) };
+            return Ok(*self.speed.get(frame).unwrap_or(last));
+        }
+        self.get_f64(p)
+    }
     fn set_bool(&mut self, p: Params, v: bool) -> PluginResult<()> { self.bools.insert(p, v); Ok(()) }
     fn get_bool(&self, p: Params) -> PluginResult<bool> { self.bools.get(&p).copied().ok_or_else(|| format!("{p:?} not captured").into()) }
     fn get_bool_at_time(&self, p: Params, _: TimeType) -> PluginResult<bool> { self.get_bool(p) }
@@ -396,11 +404,12 @@ impl GyroflowPluginParams for SnapshotParams {
     fn get_string(&self, p: Params) -> PluginResult<String> { self.strings.get(&p).cloned().ok_or_else(|| format!("{p:?} not captured").into()) }
     fn set_i32(&mut self, p: Params, v: i32) -> PluginResult<()> { self.i32s.insert(p, v); Ok(()) }
     fn get_i32(&self, p: Params) -> PluginResult<i32> { self.i32s.get(&p).copied().ok_or_else(|| format!("{p:?} not captured").into()) }
-    fn is_keyframed(&self, p: Params) -> bool { self.keyframed.contains(&p) }
+    fn is_keyframed(&self, p: Params) -> bool { if p == Params::VideoSpeed { !self.speed.is_empty() } else { self.keyframed.contains(&p) } }
     fn get_keyframes(&self, _: Params) -> Vec<(TimeType, f64)> { Vec::new() }
     fn clear_keyframes(&mut self, _: Params) -> PluginResult<()> { Ok(()) }
     fn set_f64_at_time(&mut self, _: Params, _: TimeType, _: f64) -> PluginResult<()> { Ok(()) }
     fn host_rotation(&self) -> f64 { self.host_rotation }
+    fn speed_per_frame(&self) -> Vec<f64> { self.speed.to_vec() }
 }
 
 /// What the background thread needs to compute a clip ahead the way its effect will: the effect's instance and parameters
@@ -412,7 +421,7 @@ pub struct SpecInput {
 }
 impl SpecInput {
     pub fn new(inst: &GyroflowPluginBaseInstance, params: &dyn GyroflowPluginParams, out_size: (usize, usize)) -> Self {
-        // Keyframed settings are taken at this moment: the checksums compared before the result is used cover the keyframes
+        // The clip's speed is known at every frame. Other keyframed settings are taken at this moment: the checksums compared before the result is used cover the keyframes
         // (the zoom's and the smoothing's), so a clip keyframed otherwise is computed again, never shown with these
         let mut params = SnapshotParams::capture(params);
         params.keyframed.clear();
@@ -438,6 +447,7 @@ impl SpecInput {
             h.write_u8(0xff);
         }
         h.write_u64(self.params.host_rotation().to_bits());
+        for x in self.params.speed.iter() { h.write_u64(x.to_bits()); }
         h.write_u8(self.inst.reload_values_from_project as u8);
         h.finish()
     }

@@ -147,48 +147,11 @@ impl pr::GpuFilter for PremiereGPU {
                 let mut params = ParamHandler { inner: ParamsInner::Premiere((filter, render_params.clone())), stored: inst.stored.clone() };
 
                 if params.get_bool(Params::StabilizationSpeedRamp).unwrap_or_default() {
-                    let kf = if let Ok(pr::PropertyData::Keyframes(kf)) = filter.video_segment_suite.node_property(clip_node, pr::Property::Clip_TimeRemapping) {
-                        kf.0.clone()
-                    } else {
-                        String::new()
-                    };
-
-                    let hash = gyroflow_plugin_base::hash_string(&kf);
-                    if inst.stored.read().speed_checksum != hash {
-                        if let Ok(pr::PropertyData::Time(media_fps)) = filter.video_segment_suite.node_property(media_node.1, pr::Property::Media_StreamFrameRate) {
-                            let fps = ticks_per_sec / media_fps as f64;
-
-                            let mut speed_per_frame = Vec::new();
-                            let mut prev_ticks = 0;
-                            let mut prev_new_ticks = 0;
-                            let mut frame = 0;
-                            loop {
-                                let ticks = (frame as f64 * ticks_per_sec / fps).round() as i64;
-                                let new_ticks = filter.video_segment_suite.transform_node_time(clip_node, ticks)?;
-                                if frame > 0 {
-                                    let original_diff = ticks - prev_ticks;
-                                    let new_diff = new_ticks - prev_new_ticks;
-                                    let speed = (new_diff as f64 / original_diff as f64) * 100.0;
-                                    if speed.abs() > 0.001 {
-                                        speed_per_frame.push(speed);
-                                    } else {
-                                        break;
-                                    }
-                                } else {
-                                    speed_per_frame.push(100.0);
-                                }
-                                prev_ticks = ticks;
-                                prev_new_ticks = new_ticks;
-                                frame += 1;
-                                if frame > 5_000_000 { break; }
-                            }
-                            // afterwedd: at its own speed all through (the last one is of what's left of the clip there): not
-                            // keyframed, and the same for the stabilization as every other clip at that speed
-                            if speed_per_frame.iter().rev().skip(1).all(|x| (x - 100.0).abs() < 0.001) { speed_per_frame.clear(); }
-                            let mut stored = inst.stored.write();
-                            stored.speed_per_frame = speed_per_frame;
-                            stored.speed_checksum = hash;
-                        }
+                    let was = inst.stored.read().speed_checksum;
+                    if let Some((speed_per_frame, checksum)) = speed_of_clip(filter, clip_node, media_node.1, was) {
+                        let mut stored = inst.stored.write();
+                        stored.speed_per_frame = speed_per_frame;
+                        stored.speed_checksum = checksum;
                     }
                 }
 
@@ -327,6 +290,42 @@ impl pr::GpuFilter for PremiereGPU {
         }
         Ok(())
     }
+}
+
+/// The speed of the clip `clip_node` at each frame of its media, in percent, for "Adjust stabilization to speed", with the
+/// checksum of its speed ramp. Empty at its own speed all through. `None` when the ramp's checksum is still `was`, or the
+/// media's frame rate isn't known
+pub fn speed_of_clip(filter: &pr::GpuFilterData, clip_node: i32, media_node: i32, was: u64) -> Option<(Vec<f64>, u64)> {
+    let suite = &filter.video_segment_suite;
+    let kf = match suite.node_property(clip_node, pr::Property::Clip_TimeRemapping) { Ok(pr::PropertyData::Keyframes(kf)) => kf.0.clone(), _ => String::new() };
+    let hash = gyroflow_plugin_base::hash_string(&kf);
+    if hash == was { return None; }
+    let Ok(pr::PropertyData::Time(media_fps)) = suite.node_property(media_node, pr::Property::Media_StreamFrameRate) else { return None };
+    let ticks_per_sec = pr::suites::Time::new().and_then(|x| x.ticks_per_second()).unwrap_or(254016000000) as f64;
+    let fps = ticks_per_sec / media_fps as f64;
+
+    let mut speed_per_frame = Vec::new();
+    let mut prev_ticks = 0;
+    let mut prev_new_ticks = 0;
+    let mut frame = 0;
+    loop {
+        let ticks = (frame as f64 * ticks_per_sec / fps).round() as i64;
+        let new_ticks = suite.transform_node_time(clip_node, ticks).ok()?;
+        if frame > 0 {
+            let speed = ((new_ticks - prev_new_ticks) as f64 / (ticks - prev_ticks) as f64) * 100.0;
+            if speed.abs() > 0.001 { speed_per_frame.push(speed); } else { break; }
+        } else {
+            speed_per_frame.push(100.0);
+        }
+        prev_ticks = ticks;
+        prev_new_ticks = new_ticks;
+        frame += 1;
+        if frame > 5_000_000 { break; }
+    }
+    // afterwedd: at its own speed all through (the last one is of what's left of the clip there): not keyframed, and the
+    // same for the stabilization as every other clip at that speed
+    if speed_per_frame.iter().rev().skip(1).all(|x| (x - 100.0).abs() < 0.001) { speed_per_frame.clear(); }
+    Some((speed_per_frame, hash))
 }
 
 /// The rotation of the clip in its sequence, in degrees clockwise: the Rotation of its Motion effect, an operator of the

@@ -6,7 +6,7 @@
 use premiere as pr;
 use gyroflow_plugin_base::*;
 use gyroflow_plugin_base::preload::{ self, SpecInput, Upcoming };
-use super::{ parameters::*, premiere::{ motion_rotation, perf_log }, sequence_data, CrossThreadInstance, EffectKey, StoredParams };
+use super::{ parameters::*, premiere::{ motion_rotation, speed_of_clip, perf_log }, sequence_data, CrossThreadInstance, EffectKey, StoredParams };
 use std::collections::{ HashMap, HashSet };
 use std::sync::{ Arc, Mutex };
 use std::time::{ Duration, Instant };
@@ -265,6 +265,14 @@ impl<'a> Finder<'a> {
         self.instance.inNodeID = op;
         self.params.inClipTime = time;
         let params = ParamHandler { inner: ParamsInner::Premiere((&self.filter, pr::RenderParams::from_raw(&*self.params))), stored: Arc::new(RwLock::new(stored)) };
+        if params.get_bool(Params::StabilizationSpeedRamp).unwrap_or_default() {
+            let was = params.stored.read().speed_checksum;
+            if let Some((speed_per_frame, checksum)) = speed_of_clip(&self.filter, clip, media_node, was) {
+                let mut stored = params.stored.write();
+                stored.speed_per_frame = speed_per_frame;
+                stored.speed_checksum = checksum;
+            }
+        }
         base.timeline_size = GyroflowPluginBase::rotated_size(self.size, params.host_rotation());
         Settings::Known(Box::new(SpecInput::new(&base, &params, self.size)))
     }

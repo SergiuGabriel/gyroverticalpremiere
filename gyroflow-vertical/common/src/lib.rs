@@ -562,6 +562,10 @@ pub trait GyroflowPluginParams {
     /// filmed with the camera held vertically, rotated by -90° with Premiere's Motion to fill a 9:16 sequence. The effect
     /// stabilizes the clip as it is then, and the horizon lock is turned to level the image as the host shows it
     fn host_rotation(&self) -> f64 { 0.0 }
+
+    /// The speed of the clip at each frame of its media, in percent, when the host plays it at another than its own and the
+    /// stabilization follows it: `VideoSpeed` is keyframed with it then. Empty otherwise
+    fn speed_per_frame(&self) -> Vec<f64> { Vec::new() }
 }
 
 #[derive(Default, Clone)]

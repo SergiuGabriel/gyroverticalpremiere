@@ -441,6 +441,9 @@ impl<'a, 'b> GyroflowPluginParams for ParamHandler<'a, 'b> {
         let r = ((r / 90.0).round() * 90.0).rem_euclid(360.0);
         if r > 180.0 { r - 360.0 } else { r }
     }
+    fn speed_per_frame(&self) -> Vec<f64> {
+        if self.get_bool(Params::StabilizationSpeedRamp).unwrap_or_default() { self.stored.read().speed_per_frame.clone() } else { Vec::new() }
+    }
     fn get_string(&self, p: Params) -> PluginResult<String> {
         if p == Params::InstanceId {
             return Ok(self.stored.read().instance_id.clone());
