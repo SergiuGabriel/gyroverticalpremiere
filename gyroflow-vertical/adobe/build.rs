@@ -5,6 +5,8 @@ const PF_PLUG_IN_VERSION: u16 = 13;
 const PF_PLUG_IN_SUBVERS: u16 = 28;
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-env=GYROFLOW_SOURCES={:016x}", sources());
     // The target's OS, not the one the build script runs on: they differ when cross-compiling
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "windows" {
@@ -63,4 +65,29 @@ fn main() {
         Property::AE_Reserved_Info(0),
         Property::AE_Effect_Support_URL("https://docs.gyroflow.xyz"),
     ]].into_iter().flatten().collect())
+}
+
+/// afterwedd: what the plugin is built from, all of it, as a number: what one build keeps on the disk of the clips isn't used by
+/// another one (`clip_cache`), which may compute them another way
+fn sources() -> u64 {
+    fn walk(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+        for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = f.path();
+            let name = f.file_name().to_string_lossy().to_string();
+            if path.is_dir() { if name != "target" && !name.starts_with('.') { walk(&path, files); } }
+            else if [".rs", ".wgsl", ".toml", ".lock"].iter().any(|x| name.ends_with(x)) { files.push(path); }
+        }
+    }
+    let mut files = Vec::new();
+    for dir in ["src", "../common", "../gyroflow-core/src/core", "../telemetry-parser/src"] {
+        println!("cargo:rerun-if-changed={dir}");
+        walk(std::path::Path::new(dir), &mut files);
+    }
+    files.push("Cargo.lock".into());
+    files.sort();
+    let mut h: u64 = 0xcbf29ce484222325;
+    for f in files {
+        for b in f.to_string_lossy().bytes().chain(std::fs::read(&f).unwrap_or_default()) { h = (h ^ b as u64).wrapping_mul(0x100000001b3); }
+    }
+    h
 }

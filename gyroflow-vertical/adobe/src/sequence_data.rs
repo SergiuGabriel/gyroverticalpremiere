@@ -82,6 +82,8 @@ pub fn unflatten(version: u16, bytes: &[u8]) -> CrossThreadInstance {
     }
     match decode(version, bytes) {
         Ok((id, inst)) => {
+            // afterwedd: a project just opened, maybe: its clips are read in the background
+            upcoming::restored(&inst.stored.read());
             CrossThreadInstance::map().write().entry(id).or_insert_with(|| Arc::new(RwLock::new(inst)));
             CrossThreadInstance { id }
         }

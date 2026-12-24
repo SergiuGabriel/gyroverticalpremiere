@@ -85,6 +85,10 @@ pub fn prepare(clip: Upcoming, manager_cache: &Mutex<LruCache<String, Arc<Stabil
     if clip.media.is_empty() { return; }
     let settings = clip.spec.as_ref().map_or(0, |x| x.checksum());
     let near = clip.distance <= NEAR;
+    let lens_db = {
+        let lock = manager_cache.lock();
+        lock.iter().find(|(_, v)| v.lens_profile_db.try_read().is_some_and(|x| x.loaded)).map(|(_, v)| v.clone())
+    };
     let mut e = engine().lock();
     let project = clip.spec.as_ref().map(|x| x.project_path()).filter(|x| !x.is_empty()).unwrap_or_else(|| clip.media.clone());
     if e.known.contains(&(clip.media.clone(), settings)) {
@@ -93,10 +97,6 @@ pub fn prepare(clip: Upcoming, manager_cache: &Mutex<LruCache<String, Arc<Stabil
         if !near || e.slots.contains_key(&project) || clip.spec.is_none() { return; }
     }
     e.known.insert((clip.media.clone(), settings));
-    let lens_db = {
-        let lock = manager_cache.lock();
-        lock.iter().find(|(_, v)| v.lens_profile_db.read().loaded).map(|(_, v)| v.clone())
-    };
     e.queue.push(Job { media: clip.media, spec: clip.spec, settings, distance: clip.distance, lens_db });
     if e.workers < WORKERS {
         e.workers += 1;

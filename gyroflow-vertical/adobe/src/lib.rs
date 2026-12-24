@@ -11,6 +11,8 @@ use ae::aegp::{ LayerFlags, LayerStream, TimeMode, PluginId, StreamValue };
 
 mod ui;
 mod premiere;
+mod gpu_filter_entry;
+mod upcoming;
 
 mod parameters;
 use parameters::*;
@@ -740,6 +742,7 @@ impl AdobePluginGlobal for Plugin {
                 out_data.set_return_msg(concat!("Gyroflow, v", env!("CARGO_PKG_VERSION"), "\nCopyright 2024 AdrianEddy\rGyroflow plugin."));
             }
             ae::Command::GlobalSetup => {
+                upcoming::keep_on_disk();
                 gyroflow_core::gpu::initialize_contexts();
 
                 if in_data.is_premiere() {

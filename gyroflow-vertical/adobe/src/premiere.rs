@@ -1,10 +1,10 @@
 
 use premiere as pr;
 use gyroflow_plugin_base::{ *, gyroflow_core::GyroflowCoreError };
-use super::{ parameters::*, sequence_data, CrossThreadInstance, MediaChange, EffectKey };
+use super::{ parameters::*, sequence_data, upcoming, CrossThreadInstance, MediaChange, EffectKey };
 
 #[derive(Default)]
-struct PremiereGPU;
+pub struct PremiereGPU;
 
 impl pr::GpuFilter for PremiereGPU {
     fn global_init() { }
@@ -88,7 +88,7 @@ impl pr::GpuFilter for PremiereGPU {
                         _ => false
                     }
                 };
-                let sequence_size = (render_params.render_width() as usize, render_params.render_height() as usize);
+                let sequence_size = upcoming::sequence_size(filter, &render_params);
                 if inst.stored.read().media_file_path.is_empty() {
                     if !media_path.is_empty() {
                         let mut stored = inst.stored.write();
@@ -131,6 +131,7 @@ impl pr::GpuFilter for PremiereGPU {
                     }
                 }
 
+                let t_path = t_start.elapsed();
                 static TICKS_PER_SEC: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
                 let ticks_per_sec = *TICKS_PER_SEC.get_or_init(|| pr::suites::Time::new().and_then(|x| x.ticks_per_second()).unwrap_or(254016000000) as f64);
 
@@ -231,17 +232,6 @@ impl pr::GpuFilter for PremiereGPU {
                 let t_sm0 = t_start.elapsed();
                 let stab_res = base_inst.stab_manager(&mut params, &super::global_inst().gyroflow.manager_cache, (out_size.0 as _, out_size.1 as _), false);
                 let t_sm = t_start.elapsed();
-                // afterwedd: the clips coming up, loaded and computed ahead in the background with this clip's settings
-                {
-                    let cache = &super::global_inst().gyroflow.manager_cache;
-                    let upcoming = upcoming_paths(filter, &render_params, cache);
-                    if !upcoming.is_empty() {
-                        let spec = gyroflow_plugin_base::preload::SpecInput::new(&*base_inst, &params, (out_size.0 as _, out_size.1 as _));
-                        for path in upcoming {
-                            gyroflow_plugin_base::preload::request(&path, cache, spec.clone());
-                        }
-                    }
-                }
                 if let Ok(stab) = stab_res {
                     /*{
                         let duration_ms = stab.params.read().duration_ms;
@@ -319,13 +309,17 @@ impl pr::GpuFilter for PremiereGPU {
                     let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
                     let us = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
                     perf_log(&format!(
-                        "{}{:?} {}x{}->{}x{} {:?} t={} | total {:.1} ms = instanta {:.1} + keyframes {:.1} + media {:.1} (rotatie {:.1}) + stab_manager {:.1} + pregatire {:.1} + process_pixels {:.1} (din care calcul+trimitere {:.1})",
+                        "{}{:?} {}x{}->{}x{} {:?} t={} | total {:.1} ms = instanta {:.1} + keyframes {:.1} + media {:.1} (cale {:.1}, rotatie {:.1}) + stab_manager {:.1} + pregatire {:.1} + process_pixels {:.1} (din care calcul+trimitere {:.1})",
                         if t_end.as_millis() > 30 { "SLOW " } else { "" }, std::thread::current().id(), in_size.0, in_size.1, out_size.0, out_size.1, pixel_format, render_params.clip_time(),
-                        ms(t_end), ms(t_inst), ms(t_kf - t_inst), ms(t_ramp - t_kf), ms(t_rot), ms(t_sm - t_sm0), ms(t_pp0 - t_sm), ms(t_end - t_pp0),
+                        ms(t_end), ms(t_inst), ms(t_kf - t_inst), ms(t_ramp - t_kf), ms(t_path - t_kf), ms(t_rot), ms(t_sm - t_sm0), ms(t_pp0 - t_sm), ms(t_end - t_pp0),
                         us(&gyroflow_plugin_base::gyroflow_core::PERF_PROC_US)));
                 } else {
                     log::error!("Key not found: {key}");
                 }
+                // afterwedd: the other clips of the sequence, prepared in the background. With the instance's lock released
+                drop(params);
+                drop(inst);
+                upcoming::after_render(filter, &render_params);
             }
         }
         Ok(())
@@ -336,7 +330,7 @@ impl pr::GpuFilter for PremiereGPU {
 /// clip's node like the effects applied to it. Motion's parameters are Position, Scale, Scale Width, Uniform Scale,
 /// Rotation, Anchor Point and Anti-flicker Filter: the rotation is the number right after the one checkbox, which tells it
 /// apart whatever the index of the first parameter. `None` when there's no Motion or it isn't laid out that way
-fn motion_rotation(filter: &pr::GpuFilterData, clip_node: i32, time: i64) -> Option<f64> {
+pub fn motion_rotation(filter: &pr::GpuFilterData, clip_node: i32, time: i64) -> Option<f64> {
     let suite = &filter.video_segment_suite;
     let count = suite.node_operator_count(clip_node).ok()?;
     for i in 0..count {
@@ -367,61 +361,8 @@ fn motion_rotation(filter: &pr::GpuFilterData, clip_node: i32, time: i64) -> Opt
     None
 }
 
-/// afterwedd: the videos (or their projects) of the clips with Gyroflow that come up on the timeline in the next seconds
-/// and aren't loaded yet (`gyroflow_plugin_base::preload`), so playback doesn't stop at each new clip. At most once a second
-fn upcoming_paths(filter: &pr::GpuFilterData, render_params: &pr::RenderParams, cache: &gyroflow_plugin_base::parking_lot::Mutex<gyroflow_plugin_base::lru::LruCache<String, std::sync::Arc<gyroflow_plugin_base::StabilizationManager>>>) -> Vec<String> {
-    use std::sync::Mutex;
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    {
-        let mut last = LAST.lock().unwrap();
-        if last.map(|t| t.elapsed().as_millis() < 500).unwrap_or(false) { return Vec::new(); }
-        *last = Some(std::time::Instant::now());
-    }
-    let suite = &filter.video_segment_suite;
-    let now = render_params.sequence_time();
-    let ticks_per_sec = pr::suites::Time::new().and_then(|x| x.ticks_per_second()).unwrap_or(254016000000);
-    let horizon = now + 30 * ticks_per_sec;
-    let Ok(segs) = suite.acquire_video_segments_id(filter.timeline_id()) else { return Vec::new(); };
-    let mut paths: Vec<String> = Vec::new();
-    let count = suite.segment_count(segs).unwrap_or(0);
-    for i in 0..count.min(2000) {
-        let Ok((start, end, _offset, mut hash)) = suite.segment_info(segs, i) else { continue; };
-        if end <= now || start > horizon { continue; }
-        let Ok(node) = suite.acquire_node_id(segs, &mut hash) else { continue; };
-        collect_gyroflow_media(suite, node, 0, &mut paths);
-        let _ = suite.release_video_node_id(node);
-        if paths.len() >= 12 { break; }
-    }
-    let _ = suite.release_video_segments_id(segs);
-    paths.into_iter()
-        .map(|media| GyroflowPluginBase::get_project_path(&media).unwrap_or(media))
-        .filter(|p| gyroflow_plugin_base::preload::wants(p, cache))
-        .collect()
-}
-/// The media paths of the clips under `node` that have a Gyroflow effect
-fn collect_gyroflow_media(suite: &pr::suites::VideoSegment, node: i32, depth: u32, out: &mut Vec<String>) {
-    if depth > 6 || out.len() >= 12 { return; }
-    let has_gyroflow = (0..suite.node_operator_count(node).unwrap_or(0)).any(|i| {
-        let Ok(op) = suite.acquire_operator_node_id(node, i) else { return false; };
-        let yes = matches!(suite.node_property(op, pr::Property::Effect_FilterMatchName), Ok(pr::PropertyData::String(n)) if n.to_lowercase().contains("gyroflow"));
-        let _ = suite.release_video_node_id(op);
-        yes
-    });
-    let inputs = suite.node_input_count(node).unwrap_or(0);
-    for i in 0..inputs.min(64) {
-        let Ok((_, input)) = suite.acquire_input_node_id(node, i) else { continue; };
-        if has_gyroflow {
-            if let Ok(pr::PropertyData::String(p)) = suite.node_property(input, pr::Property::Media_InstanceString) {
-                if !p.is_empty() && !out.contains(&p) { out.push(p); }
-            }
-        }
-        collect_gyroflow_media(suite, input, depth + 1, out);
-        let _ = suite.release_video_node_id(input);
-    }
-}
-
 /// afterwedd: timing log, written only when the folder ~/Downloads/GyroflowPerf exists (never on other people's Macs)
-fn perf_log(line: &str) {
+pub fn perf_log(line: &str) {
     use std::io::Write;
     use std::sync::atomic::{ AtomicU64, Ordering };
     static COUNT: AtomicU64 = AtomicU64::new(0);
@@ -433,11 +374,9 @@ fn perf_log(line: &str) {
     let n = COUNT.fetch_add(1, Ordering::Relaxed);
     let notes = gyroflow_plugin_base::preload::take_notes();
     let slow = line.contains("SLOW");
-    if n > 400 && n % 25 != 0 && notes.is_empty() && !slow { return; }   // the first 400 frames, then one in 25 (and anything notable)
+    if n > 400 && n % 25 != 0 && notes.is_empty() && !slow && !line.starts_with("  ") { return; }   // the first 400 frames, then one in 25 (and anything notable)
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("perf.log")) {
         for note in notes { let _ = writeln!(f, "  * {note}"); }
         let _ = writeln!(f, "{line}");
     }
 }
-
-pr::define_gpu_filter!(PremiereGPU);
